@@ -59,12 +59,20 @@ $jacobin 只诊断这个回归，不改代码。预算到了仍未复现就汇�
 
 ## 让经验在下次任务里有用
 
-可以在一次任务开始时要求「验收完成或明确阻塞后做短复盘」，也可以在项目的 `AGENTS.md` 把它设为长期收尾规则。当前没有后台任务自动触发，每次只调用 `$jacobin` 并不保证复盘、持久化或自改 Skill。
+普通 `$jacobin` 工程任务先交付，再做一次低优先级检查。**最多 30 秒、1 条记录，不另开测试或派工。** 没有新证据、任务未结束、用户要求跳过或到时，就直接收尾。下一次任务会优先查已授权的方法库，只复用适用且已验证的方法。
 
-```text
-$jacobin 做完这个任务后做短复盘：事实和验收证据是什么，哪里发生了返工，哪条原则能复用、何时不适用。最多提一个 Skill 改进候选；不改 Skill，不发布。
+要保留跨会话经验，可从本仓库根目录运行一次以下命令。它仅初始化一个私有本地库，不启动后台服务、不把使用记录写入仓库。已有库时，不要再初始化；用 `--library` 指定那个已授权且权限受限的目录。
+
+```bash
+(
+  set -eu
+  umask 077
+  jacobin_learning_root="${CODEX_HOME:-$HOME/.codex}/jacobin-learning"
+  python3 skills/jacobin-methodology/scripts/init_library.py "$jacobin_learning_root"
+  python3 skills/jacobin/scripts/learning.py --library "$jacobin_learning_root/.methodology" enable
+)
 ```
 
-1. 用 [jacobin-methodology](skills/jacobin-methodology/SKILL.md) 从每次复盘提炼候选方法。需要跨会话记忆时，明确授权一个本地 `.methodology/` 位置，只存脱敏事实、证据索引、方法版本和适用边界。没有新发现就不建卡。
-2. 下一次任务开始时，按触发条件、适用范围和例外查已验证的方法，记录实际使用的版本。候选方法先拿可比任务和反例测试；一次成功不算验证。
-3. 同类问题反复出现、且证据指向 Skill 规则时，再用 [jacobin-upgrader](skills/jacobin-upgrader/SKILL.md) 确认要改哪些 Skill。冻结旧版和用例，让新旧版做同一批任务，比较验收通过率、误报通过、返工、耗时和 token。缺测就标未知，不改当前版本；通过后才按授权更新，并保留回退点。GitHub 发布另需授权。
+只有同一个 Skill 的同一问题有 **3 个独立、可比且有证据的任务**，才排队做改进。需维护时，可发「`$jacobin` 运行一次低优先级维护轮次：只评估已授权范围内的一个候选，不替换、不发布」，确认维护范围、目标 Skill 和当前基线。已经配置外层调度的环境也可在维护窗口触发此请求；安装 Skill 本身不会启动调度。
+
+每个维护窗口最多 **1 个候选、10 分钟**，用同一批用例对照新旧版。无新证据不重跑；关键失败、缺失指标或超时就停。测试达标只标为待批准，保留回退点，不自动替换正在用的 Skill，也不推 GitHub。详见[学习闭环和停止规则](skills/jacobin/references/learning-loop.md)。

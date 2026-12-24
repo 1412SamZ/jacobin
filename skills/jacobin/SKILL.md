@@ -30,8 +30,7 @@ jacobin-scope
   → jacobin-acceptance
   → select the team (below); jacobin-coordination only if dispatch or handoffs are needed
   → authorized implementation / verification / review
-  → jacobin-methodology
-  → jacobin-upgrader
+  → primary delivery → optional bounded learning check
 ```
 
 Route by intent. For a Bug, regression, incident, intermittent failure, or an unreproduced defect, insert `jacobin-defect` after scope and before acceptance. A feature request, ordinary change or quoted example alone is not a defect. For mixed requests, isolate the defect work and its evidence; don't use a feature test to close a Bug.
@@ -42,13 +41,20 @@ jacobin-scope
   → jacobin-acceptance (confirm separate post-fix gates before editing)
   → authorized implementation only if requested and supported by evidence
   → defect + acceptance verification
-  → jacobin-methodology
-  → jacobin-upgrader
+  → primary delivery → optional bounded learning check
 ```
 
 `jacobin-defect` owns the diagnostic record and stopping rules, not code ownership. Keep the same task ID, defect record version, budget counters and acceptance contract across any handoff. A diagnosis-only request stops before editing. On exhaustion report `not_reproduced` or `blocked` and stop; neither means fixed. Only confirmed gates with complete evidence can close the defect. A tenfold diff reduction is an optimization target only, never a release gate.
 
 Use `jacobin-review` only when the request contains Android Automotive display code or an explicit request for that review. Do not use it as a generic Web, Python, network, or product reviewer.
+
+## Low-priority learning
+
+For an engineering task, automatically check at start for an already authorized methodology index. At most one quick lookup; use a method by default only if it is `validated` and its trigger, scope and exclusions match. No history search or candidate reuse by default.
+
+After the primary outcome, check whether the task is terminal and has one new, useful, sanitized observation already supported by evidence. Skip for an opt-out, nonterminal or plan-only work, trivial work with no lesson, or a closing deadline. This check never blocks delivery. If eligible, [record once](references/learning-loop.md): at most one observation, one helper call, 30 seconds, and one optional final-report line. Use no extra tests, Agents, or retries. Without authorization for a private ledger, keep a useful lesson in the current response only, or omit it under budget pressure.
+
+Three comparable independent tasks with the same evidenced Skill gap can queue a candidate; ordinary tasks never launch upgrades. Only in a separate authorized maintenance window, automatically claim at most one eligible candidate and run the [bounded comparison](references/learning-loop.md). Stop on insufficient evidence, expired budget, a critical failure, or an unchanged previously attempted input. Keep the in-use Skill unchanged until gates and authorization are satisfied. No background jobs or automatic GitHub publication are implied.
 
 ## Reflection abstraction levels
 
