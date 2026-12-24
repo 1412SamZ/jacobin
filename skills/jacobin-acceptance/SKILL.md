@@ -32,6 +32,22 @@ The first response to an ambiguous goal must contain both useful candidate goals
 - Evidence outranks self-report. Do not call a criterion verified without the observation, artifact, test result, trace, or review record that supports it.
 - When a metric could pass while the user would still reject the result, surface that counterexample and ask what is missing.
 
+## 关键验收门槛
+
+把验收结果分成三个层级，不要用较低层级的证据替代较高层级的证据：
+
+```text
+artifact_verified    源码、测试、构建产物或静态契约已验证
+runtime_verified     目标设备、部署环境或真实集成链路已运行
+user_verified        用户核心任务在约定场景中完成
+```
+
+`overall` 只能取适用层级中的最低状态。关键运行层级为 `unknown` 或 `blocked` 时，整体只能是 `conditional` / `unverified`，不能写成 `passed`。如果任务只要求产物交付，可以明确把验收范围限定为 `artifact_verified`，不能暗示运行层级也已通过。
+
+凡是会删除、合并或改写输入内容的实现，都要在验收契约中列出语义不变量和对抗样例。至少覆盖适用的否定、条件、数字/名称、时间改口、主客体反转和表面相似但事实不同的输入；关键事实错误数大于零时直接失败，不能被平均分抵消。
+
+如果实际实现偏离了用户点名的方法或技术路线，验收记录必须同时写出偏差、原因、是否得到确认，以及验收的是用户结果还是指定方法本身。没有这条记录时，不得把替代实现标为“按原方案完成”。
+
 ## Workflow
 
 ### 1. Parse the request

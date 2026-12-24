@@ -46,6 +46,8 @@ For local runs, store events as one JSON object per line under a run directory s
 6. Record conflicts, waiting, retries, rework, and decisions as events.
 7. Stop or reduce parallelism when coordination cost exceeds the user-approved limit or when quality gates fail.
 
+关闭任务前逐个核对派工包的事件链：`task.assigned → artifact.ready → handoff.acknowledged → verification.completed`。缺少中间事件时，不能把该包计入已交付或一次验收通过；如果某个环节确实不适用，必须记录 `not_applicable` 及理由。`handoff.acknowledged` 只证明接收，不证明质量通过；最终状态仍以验收契约为准。
+
 Do not claim collaboration improved efficiency from Agent count, document length, or a final green test alone.
 
 ## Efficiency and quality measurement

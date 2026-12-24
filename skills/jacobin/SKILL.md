@@ -50,6 +50,40 @@ jacobin-scope
 
 Use `jacobin-review` only when the request contains Android Automotive display code or an explicit request for that review. Do not use it as a generic Web, Python, network, or product reviewer.
 
+## Reflection abstraction levels
+
+When the user asks for a review, retrospective, methodology summary, or Skill
+improvement, first identify the requested abstraction level. Do not silently
+replace a request for transferable ideas with an audit of fields, tools, or
+workflow mechanics.
+
+Use these levels separately:
+
+1. **Execution review** — what happened, what was slow, what failed, and what
+   evidence exists.
+2. **Skill review** — which instruction, routing rule, acceptance gate, or
+   artifact contract should change.
+3. **Transferable abstraction** — what general principle or reusable way of
+   thinking can be extracted from the case, including where it does not apply.
+
+For a transferable-abstraction request, lead with this chain:
+
+```text
+case fact → judgment → general principle → boundary/counterexample → reusable method
+```
+
+Keep the case and the abstraction distinct. A principle inferred from one case
+is `candidate`, not `validated`; it becomes reusable only after the user confirms
+the intended abstraction or comparable cases support it. Never turn a successful
+fixture, one user's preference, or one tool's behavior into a domain-wide rule.
+
+Before proposing Skill edits, restate the user's expected output in one sentence
+and check it against the response. If the user asks for general ideas, answer the
+general ideas first; Skill changes are a separate proposal with rationale,
+non-goals, evidence, and rollback. If the requested level is ambiguous, present
+the possible levels and ask one focused question rather than choosing the most
+mechanical one.
+
 ## Who does the work?
 
 The main Agent makes the staffing decision; children do not recursively staff their own packages unless assigned orchestration explicitly. Apply these rules in order:
@@ -61,7 +95,7 @@ The main Agent makes the staffing decision; children do not recursively staff th
 
 ## Required behavior
 
-1. Preserve the current user request verbatim or by a stable reference before interpreting it. Never substitute a previous example or test fixture.
+1. Preserve the current user request verbatim or by a stable reference before interpreting it. Do not substitute an example or fixture for the task. For illustrative examples, separate the shared requirement, sample details, and explicit limits. Check a comparable case before special-casing; restrict behavior only for explicit scope or a real domain difference. See [example-scope](../jacobin-methodology/references/example-scope.md) for the check and its boundaries.
 2. Ask only high-leverage questions, but when a concept is vague, first offer candidate dimensions, candidate metrics, candidate methods, evidence, confidence, and missing information. They remain `inferred` or `proposed` until the user confirms them.
 3. Keep scope and acceptance separate: scope decides what to do; acceptance decides what counts as done.
 4. Register each participating Agent with one primary Skill, one responsibility, and one bounded read/write domain. If the coordinator also implements or verifies, report the run as not strict 1:1.
@@ -74,6 +108,10 @@ The main Agent makes the staffing decision; children do not recursively staff th
 Return a compact report containing:
 
 - current request and any confirmed interpretation;
+- requested abstraction level (`execution_review`, `skill_review`, or
+  `transferable_abstraction`);
+- for a retrospective, the separation between case facts, judgments,
+  transferable principles, boundaries/counterexamples, and reusable methods;
 - members loaded and members explicitly not applicable;
 - scope and acceptance artifacts;
 - Agent registry and handoff status;
