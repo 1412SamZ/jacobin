@@ -1,0 +1,4 @@
+interface:
+  display_name: "Skill Upgrader"
+  short_description: "Audit and iteratively improve Codex skills"
+  default_prompt: "Use $jacobin-upgrader to observe a multi-Agent run or audit and upgrade the selected Codex skills."

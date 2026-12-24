@@ -1,0 +1,25 @@
+bundle: jacobin
+version: 0.3.0
+members:
+  # Paths resolve relative to this manifest file's directory.
+  - name: jacobin-scope
+    path: ../../jacobin-scope
+    role: scope
+  - name: jacobin-acceptance
+    path: ../../jacobin-acceptance
+    role: acceptance
+  - name: jacobin-defect
+    path: ../../jacobin-defect
+    role: defect diagnosis, reproduction, and verification contract
+  - name: jacobin-coordination
+    path: ../../jacobin-coordination
+    role: coordination
+  - name: jacobin-methodology
+    path: ../../jacobin-methodology
+    role: methodology
+  - name: jacobin-upgrader
+    path: ../../jacobin-upgrader
+    role: evaluation
+  - name: jacobin-review
+    path: ../../jacobin-review
+    role: Android display domain review

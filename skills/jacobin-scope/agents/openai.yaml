@@ -1,0 +1,7 @@
+interface:
+  display_name: "任务范围与交付评估"
+  short_description: "拆解真实工作并量化工程交付、产品成功与岗位协作验收"
+  brand_color: "#2563EB"
+  default_prompt: "使用 $jacobin-scope 评估当前需求，拆解核心工作并补齐工程交付与产品成功所需的岗位、JD职责和量化验收标准。"
+policy:
+  allow_implicit_invocation: true

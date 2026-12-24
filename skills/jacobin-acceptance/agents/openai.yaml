@@ -1,0 +1,7 @@
+interface:
+  display_name: "量化验收标准"
+  short_description: "把模糊目标变成可验证的验收契约"
+  default_prompt: "Use $jacobin-acceptance to define and confirm measurable acceptance criteria before executing this task."
+
+policy:
+  allow_implicit_invocation: true

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Agent Coordination Runtime"
+  short_description: "Coordinate agents with structured handoffs"
+  default_prompt: "Use this skill to enforce one primary Skill per Agent, versioned handoffs, and measured collaboration cost."

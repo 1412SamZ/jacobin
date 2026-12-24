@@ -1,0 +1,7 @@
+interface:
+  display_name: "缺陷诊断与量化修复"
+  short_description: "控制复现预算、根因证据和回归验收"
+  default_prompt: "使用 $jacobin-defect 处理这个 Bug：先建立复现契约和预算，再用证据确认根因、审计最小修复并量化验收。"
+
+policy:
+  allow_implicit_invocation: true

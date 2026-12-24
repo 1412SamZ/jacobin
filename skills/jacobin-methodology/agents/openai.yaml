@@ -1,0 +1,4 @@
+interface:
+  display_name: "Methodology Refinery"
+  short_description: "发现、量化评审并沉淀可复用的方法论，持续记录改进与复用"
+  default_prompt: "用 $jacobin-methodology 只评审和改进方法论，不实施业务方法。"

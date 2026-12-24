@@ -1,0 +1,4 @@
+interface:
+  display_name: "Jacobin Skill Bundle"
+  short_description: "Scope work, triage bugs, and verify delivery"
+  default_prompt: "用 $jacobin 明确这次变更的范围和验收标准，再按授权执行并报告证据；如果是 Bug，先定复现方法和停止条件。"
