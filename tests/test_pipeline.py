@@ -1,0 +1,276 @@
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CHECK_SCRIPT = ROOT / "scripts" / "check_skills.py"
+ORCH_SCRIPT = ROOT / "pipeline" / "orchestrator.py"
+
+
+def make_temp_repo(tmp: Path) -> Path:
+    repo = tmp / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test User"], cwd=repo, check=True)
+    for item in ("skills", "packs", "scripts", "pipeline", "tests"):
+        shutil.copytree(ROOT / item, repo / item, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy2(ROOT / "README.md", repo / "README.md")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "baseline"], cwd=repo, check=True, capture_output=True)
+    return repo
+
+
+class GateAndPipelineTest(unittest.TestCase):
+    def test_check_skills_passes_on_repo(self):
+        res = subprocess.run([sys.executable, "-B", str(CHECK_SCRIPT), "--json"], text=True, capture_output=True)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["golden_cases"], 8)
+        self.assertEqual(data["role_cards"], 2)
+
+    def test_check_skills_rejects_deleted_guardrail_and_budget_bloat(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = make_temp_repo(Path(td))
+            acc = repo / "skills" / "jacobin-acceptance" / "SKILL.md"
+            acc.write_text(acc.read_text(encoding="utf-8").replace("user_verified", "removed"), encoding="utf-8")
+            res = subprocess.run([sys.executable, "-B", str(CHECK_SCRIPT), "--root", str(repo)], text=True, capture_output=True)
+            self.assertEqual(res.returncode, 1)
+            self.assertIn("user_verified", res.stderr)
+
+            # Budget check
+            res2 = subprocess.run(
+                [sys.executable, "-B", str(CHECK_SCRIPT), "--root", str(repo), "--max-core-md-bytes", "1000"],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res2.returncode, 1)
+            self.assertIn("budget exceeded", res2.stderr)
+
+            # Deleting golden-cases.json must fail G1 (no silent skip)
+            (repo / "tests" / "golden-cases.json").unlink()
+            res3 = subprocess.run(
+                [sys.executable, "-B", str(CHECK_SCRIPT), "--root", str(repo)],
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res3.returncode, 1)
+            self.assertIn("missing tests/golden-cases.json", res3.stderr)
+
+    def test_enqueue_dedup_and_wip_limit(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            def enq(key):
+                return json.loads(subprocess.check_output(
+                    [sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "enqueue", key, "--title", key, "--max-wip", "2"],
+                    text=True,
+                ))
+            self.assertEqual(enq("iss-1")["status"], "queued")
+            self.assertEqual(enq("iss-1")["status"], "duplicate")
+            self.assertEqual(enq("iss-2")["status"], "queued")
+            self.assertEqual(enq("iss-3")["status"], "wip_limit")
+
+    def test_enqueue_gh_read_only_and_dedup(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            state = tmp / "state"
+            fake_gh = tmp / "fake_gh.py"
+            fake_gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "assert sys.argv[1:3] == ['issue', 'view'], sys.argv\n"
+                "print(json.dumps({'number': 42, 'title': 'Owner issue', 'body': 'Fix wording'}))\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o755)
+            out1 = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "enqueue-gh", "42", "--gh-bin", str(fake_gh),
+            ], text=True))
+            out2 = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "enqueue-gh", "42", "--gh-bin", str(fake_gh),
+            ], text=True))
+            self.assertEqual(out1, {"status": "queued", "issue_key": "gh-42"})
+            self.assertEqual(out2["status"], "duplicate")
+
+    def test_g1_failure_short_circuits_before_reviewer(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = make_temp_repo(tmp)
+            state = tmp / "state"
+            wt_root = tmp / "worktrees"
+            marker = tmp / "reviewer_called"
+            worker = [sys.executable, "-c", (
+                "from pathlib import Path; import os; "
+                "p=Path(os.environ['JACOBIN_WORKTREE'])/'skills/jacobin-acceptance/SKILL.md'; "
+                "p.write_text(p.read_text(encoding='utf-8').replace('user_verified','deleted'), encoding='utf-8')"
+            )]
+            reviewers = [{
+                "name": "rv", "model": "other-model",
+                "cmd": [sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).write_text('called'); print('APPROVE')"],
+            }]
+            subprocess.check_call([sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "enqueue", "iss-g1", "--title", "break guardrail"], stdout=subprocess.DEVNULL)
+            out = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "run", "iss-g1",
+                "--repo", str(repo), "--worktree-root", str(wt_root),
+                "--worker-model", "worker-model", "--worker-cmd-json", json.dumps(worker),
+                "--reviewers-json", json.dumps(reviewers),
+            ], text=True))
+            self.assertEqual(out["state"], "blocked")
+            self.assertEqual(out["reason"], "gate_g1_failed")
+            self.assertFalse(marker.exists(), "Reviewer must not run when G1 fails")
+
+    def test_fallback_reviewer_retry_then_draft_pr_and_watch_events(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = make_temp_repo(tmp)
+            state = tmp / "state"
+            wt_root = tmp / "worktrees"
+            events = tmp / "events.jsonl"
+            worker = [sys.executable, "-c", (
+                "from pathlib import Path; import os; "
+                "p=Path(os.environ['JACOBIN_WORKTREE'])/'README.md'; "
+                "p.write_text(p.read_text(encoding='utf-8')+'\\nNote round '+os.environ['JACOBIN_ROUND']+'\\n', encoding='utf-8')"
+            )]
+            reviewers = [
+                {"name": "same", "model": "model-w", "cmd": [sys.executable, "-c", "print('APPROVE')"]},
+                {"name": "down", "model": "model-a", "cmd": [sys.executable, "-c", "raise SystemExit(2)"]},
+                {"name": "fb", "model": "model-b", "cmd": [sys.executable, "-c", (
+                    "import os; assert 'G1=PASS' in os.environ['JACOBIN_G1_OUTPUT']; "
+                    "print('REQUEST_CHANGES' if os.environ['JACOBIN_ROUND']=='1' else 'APPROVE')"
+                )]},
+            ]
+            subprocess.check_call([sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "--events-jsonl", str(events), "enqueue", "iss-ok", "--title", "small doc note"], stdout=subprocess.DEVNULL)
+            out = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "--events-jsonl", str(events), "run", "iss-ok",
+                "--repo", str(repo), "--worktree-root", str(wt_root),
+                "--worker-model", "model-w", "--worker-cmd-json", json.dumps(worker),
+                "--reviewers-json", json.dumps(reviewers),
+            ], text=True))
+            self.assertEqual(out["state"], "draft_pr")
+            self.assertEqual(out["rounds"], 2)
+            self.assertEqual(out["reviewer"], "fb:model-b")
+            self.assertEqual(out["g2_status"], "needs_measurement")
+            self.assertTrue(Path(out["patch_path"]).is_file())
+            ev_lines = [json.loads(x) for x in events.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(ev_lines[-1]["v"], 1)
+            self.assertEqual(ev_lines[-1]["issue_key"], "iss-ok")
+            self.assertEqual(ev_lines[-1]["state"], "draft_pr")
+            self.assertNotIn("activity", ev_lines[-1])
+            self.assertIn("gate_g1", [e["state"] for e in ev_lines])
+            # Main checkout stays untouched
+            self.assertNotIn("Note round", (repo / "README.md").read_text(encoding="utf-8"))
+
+    def test_report_issue_redacts_and_defaults_to_dry_run(self):
+        script = ROOT / "pipeline" / "report_issue.py"
+        fake_gh = Path(tempfile.mkdtemp()) / "should_not_run.py"
+        fake_gh.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(99)\n", encoding="utf-8")
+        fake_gh.chmod(0o755)
+        try:
+            out = subprocess.check_output([
+                sys.executable, "-B", str(script),
+                "--title", "Leak test for /Users/alice/secret/repo",
+                "--skill", "jacobin-scope",
+                "--gap", "Token sk-1234567890abcdefghijklmnop and mail alice@example.com",
+                "--evidence", "Bearer abcdefghijklmnop123456 and ghp_1234567890abcdef123456",
+                "--counterexample", "Solo prototype blocked at /home/bob/work",
+                "--gh-bin", str(fake_gh),
+            ], text=True)
+            self.assertIn("DRY-RUN", out)
+            for secret in [
+                "/Users/alice/secret/repo",
+                "/home/bob/work",
+                "sk-1234567890abcdefghijklmnop",
+                "alice@example.com",
+                "abcdefghijklmnop123456",
+                "ghp_1234567890abcdef123456",
+            ]:
+                self.assertNotIn(secret, out)
+            self.assertIn("[REDACTED_PATH]", out)
+            self.assertIn("[REDACTED_API_KEY]", out)
+            self.assertIn("[REDACTED_GH_TOKEN]", out)
+            self.assertIn("[REDACTED_EMAIL]", out)
+        finally:
+            fake_gh.unlink(missing_ok=True)
+            fake_gh.parent.rmdir()
+
+    def test_untracked_file_captured_and_case_insensitive_model_skip(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = make_temp_repo(tmp)
+            state = tmp / "state"
+            wts = tmp / "wts"
+            worker = tmp / "worker_new_file.py"
+            worker.write_text(
+                "#!/usr/bin/env python3\n"
+                "from pathlib import Path\n"
+                "import os\n"
+                "(Path(os.environ['JACOBIN_WORKTREE']) / 'docs_new.md').write_text('# Brand new doc\\n', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            worker.chmod(0o755)
+            same_model_rev = tmp / "same_rev.py"
+            same_model_rev.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(42)\n", encoding="utf-8")
+            same_model_rev.chmod(0o755)
+            cross_rev = tmp / "cross_rev.py"
+            cross_rev.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os\n"
+                "from pathlib import Path\n"
+                "diff_path = Path(os.environ['JACOBIN_DIFF_FILE'])\n"
+                "assert 'docs_new.md' in diff_path.read_text(encoding='utf-8'), 'untracked file missing from diff file'\n"
+                "print('APPROVE')\n",
+                encoding="utf-8",
+            )
+            cross_rev.chmod(0o755)
+
+            subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "enqueue", "iss-newfile", "--title", "Add new doc",
+            ], text=True)
+            out = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "run", "iss-newfile", "--repo", str(repo), "--worktree-root", str(wts),
+                "--worker-model", "Codex",
+                "--worker-cmd-json", json.dumps([str(worker)]),
+                "--reviewers-json", json.dumps([
+                    {"name": "skip-case", "model": "codex", "cmd": [str(same_model_rev)]},
+                    {"name": "cross", "model": "claude", "cmd": [str(cross_rev)]},
+                ]),
+            ], text=True))
+            self.assertEqual(out["state"], "draft_pr")
+            self.assertEqual(out["reviewer"], "cross:claude")
+            self.assertIn("docs_new.md", Path(out["patch_path"]).read_text(encoding="utf-8"))
+
+    def test_review_exceeds_two_retry_rounds_blocks(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = make_temp_repo(tmp)
+            state = tmp / "state"
+            wt_root = tmp / "worktrees"
+            worker = [sys.executable, "-c", (
+                "from pathlib import Path; import os; "
+                "p=Path(os.environ['JACOBIN_WORKTREE'])/'README.md'; "
+                "p.write_text(p.read_text(encoding='utf-8')+'\\nTry '+os.environ['JACOBIN_ROUND']+'\\n', encoding='utf-8')"
+            )]
+            reviewers = [{"name": "strict", "model": "model-b", "cmd": [sys.executable, "-c", "print('REQUEST_CHANGES')"]}]
+            subprocess.check_call([sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "enqueue", "iss-loop", "--title", "loop test"], stdout=subprocess.DEVNULL)
+            out = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "run", "iss-loop",
+                "--repo", str(repo), "--worktree-root", str(wt_root),
+                "--worker-model", "model-w", "--worker-cmd-json", json.dumps(worker),
+                "--reviewers-json", json.dumps(reviewers),
+            ], text=True))
+            self.assertEqual(out["state"], "blocked")
+            self.assertEqual(out["reason"], "review_rounds_exceeded")
+            self.assertEqual(out["rounds"], 3)
+
+
+if __name__ == "__main__":
+    unittest.main()
