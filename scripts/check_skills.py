@@ -8,7 +8,7 @@ import re
 import sys
 
 GUARDRAILS = {
-    "skills/jacobin/SKILL.md": ["not_applicable"],
+    "skills/jacobin/SKILL.md": ["not_applicable", "attribution_unclear"],
     "skills/jacobin-scope/SKILL.md": ["可行性前置检查", "方法偏差记录"],
     "skills/jacobin-acceptance/SKILL.md": [
         "artifact_verified",
