@@ -70,11 +70,18 @@ python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
 # 8. Poll labeled open GitHub Issues (dry-run by default; add --execute --open-draft-pr for scheduled Draft PRs, NEVER auto-merges)
 python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
   poll-gh --repo /path/to/app-repo --worktree-root /tmp/app-worktrees --label auto
+
+# 9. Deterministic threshold check before waking jacobin-methodology (0 AI cost below threshold)
+# --sync-pr-states polls open Draft PRs read-only: merged=positive, closed=negative, open=ignored
+python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
+  retro-check --sync-pr-states --min-gap-count 3 --min-batch-size 5
 ```
 
 ## Notes
 
-- Wrapper scripts (`pipeline/wrappers/`) read `JACOBIN_ISSUE_TITLE`, `JACOBIN_ISSUE_BODY`, `JACOBIN_WORKTREE`, `JACOBIN_ROLE_CARD`, `JACOBIN_ROUND`, `JACOBIN_REVIEW_FEEDBACK`, `JACOBIN_DIFF`, and `JACOBIN_G1_OUTPUT` from the environment (so untrusted Issue text is never shell-interpolated).
-- `pipeline.sqlite3` is the single state machine for queue, dedup, retries, and `events.jsonl` (legacy manual `record_event.py` / event schemas were removed).
+- Wrapper scripts (`pipeline/wrappers/`) read `JACOBIN_ISSUE_TITLE`, `JACOBIN_ISSUE_BODY`, `JACOBIN_WORKTREE`, `JACOBIN_ROLE_CARD`, `JACOBIN_ROUND`, `JACOBIN_REVIEW_FEEDBACK`, `JACOBIN_DIFF`, `JACOBIN_G1_OUTPUT`, and optional `JACOBIN_USAGE_FILE` from the environment (so untrusted Issue text is never shell-interpolated).
+- **Honest cost tracking**: `wall_ms` is measured deterministically around Worker/Reviewer subprocesses; `tokens_in`/`tokens_out` are recorded only when a wrapper writes real provider usage (`api_usage`/`cli_json`) to `JACOBIN_USAGE_FILE`, otherwise left `NULL` (`unknown`).
+- **Semantic `gap` & ownership**: Reviewers may append `gap=<short-kebab-slug> | owner=business|skill|unclear`. `retro-check` clusters strictly by `(gap, owner)` across finalized evidence (`merged`, `closed`, `blocked`), ignores `open` PRs, rechecks `closed` PRs for reopen/merge, and emits a redacted snapshot only when thresholds are met (pass `--ack-snapshot <snap.json>` after handing that exact snapshot to `jacobin-methodology`, or `--mark-reviewed` to acknowledge inline).
+- `pipeline.sqlite3` is the single state machine for queue, dedup, retries, `events.jsonl`, PR state, and retro checkpoints (legacy manual `record_event.py` / event schemas were removed).
 - `codex_reviewer.sh` is verified live via `review-diff`; `antigravity_worker.sh`, `codex_worker.sh`, `claude_reviewer.sh`, `kimi/glm/deepseek` API wrappers, and `G2` behavioral evaluation remain `needs_measurement`.
 - Optional OpenAI-compatible reviewers read `KIMI_API_KEY`/`MOONSHOT_API_KEY`, `GLM_API_KEY`/`ZHIPU_API_KEY`, or `DEEPSEEK_API_KEY` from the environment and exit `1` cleanly when unset so `orchestrator.py` skips them automatically.
