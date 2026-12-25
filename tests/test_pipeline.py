@@ -241,11 +241,11 @@ class GateAndPipelineTest(unittest.TestCase):
                 "--worker-cmd-json", json.dumps([str(worker)]),
                 "--reviewers-json", json.dumps([
                     {"name": "skip-case", "model": "codex", "cmd": [str(same_model_rev)]},
-                    {"name": "cross", "model": "claude", "cmd": [str(cross_rev)]},
+                    {"name": "cross", "model": "gemini", "cmd": [str(cross_rev)]},
                 ]),
             ], text=True))
             self.assertEqual(out["state"], "draft_pr")
-            self.assertEqual(out["reviewer"], "cross:claude")
+            self.assertEqual(out["reviewer"], "cross:gemini")
             self.assertIn("docs_new.md", Path(out["patch_path"]).read_text(encoding="utf-8"))
 
     def test_review_exceeds_two_retry_rounds_blocks(self):
@@ -366,6 +366,65 @@ class GateAndPipelineTest(unittest.TestCase):
             self.assertNotEqual(out["results"][0]["patch_path"], out["results"][1]["patch_path"])
             self.assertIn("note_par-1.md", Path(out["results"][0]["patch_path"]).read_text(encoding="utf-8"))
             self.assertIn("note_par-2.md", Path(out["results"][1]["patch_path"]).read_text(encoding="utf-8"))
+
+    def test_poll_gh_dry_run_and_execute_with_opt_in_draft_pr(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            state = tmp / "state"
+            wts = tmp / "wts"
+            bare = tmp / "origin.git"
+            subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+            repo = make_temp_repo(tmp)
+            subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=repo, check=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=repo, check=True, capture_output=True)
+
+            fake_gh = tmp / "fake_gh.py"
+            fake_gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if sys.argv[1:3] == ['issue', 'list']:\n"
+                "    print(json.dumps([{'number': 77, 'title': 'Auto PR test', 'body': 'Add note'}]))\n"
+                "elif sys.argv[1:3] == ['pr', 'create']:\n"
+                "    assert '--draft' in sys.argv\n"
+                "    print('https://github.com/example/repo/pull/77')\n"
+                "else:\n"
+                "    sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o755)
+            worker = [sys.executable, "-c", "from pathlib import Path; import os; (Path(os.environ['JACOBIN_WORKTREE'])/'auto77.md').write_text('# 77\\n', encoding='utf-8')"]
+            reviewers = [{"name": "codex", "model": "codex", "cmd": [sys.executable, "-c", "print('APPROVE')"]}]
+
+            # Default mode is dry-run (does not enqueue or push)
+            dry = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "poll-gh", "--repo", str(repo), "--worktree-root", str(wts),
+                "--label", "auto", "--gh-bin", str(fake_gh),
+            ], text=True))
+            self.assertEqual(dry["mode"], "dry_run")
+            self.assertEqual(dry["would_enqueue"], ["gh-77"])
+
+            # Explicit --execute --open-draft-pr runs worker, pushes branch, opens Draft PR
+            exe = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "poll-gh", "--repo", str(repo), "--worktree-root", str(wts),
+                "--label", "auto", "--gh-bin", str(fake_gh),
+                "--execute", "--open-draft-pr",
+                "--worker-model", "gemini", "--worker-cmd-json", json.dumps(worker),
+                "--g1-cmd-json", json.dumps([sys.executable, "-c", "print('G1=OK')"]),
+                "--reviewers-json", json.dumps(reviewers),
+            ], text=True))
+            self.assertEqual(exe["mode"], "execute")
+            self.assertEqual(exe["batch"]["results"][0]["draft_pr_url"], "https://github.com/example/repo/pull/77")
+
+            # Second poll deduplicates gh-77 cleanly
+            second = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "poll-gh", "--repo", str(repo), "--worktree-root", str(wts),
+                "--label", "auto", "--gh-bin", str(fake_gh), "--execute",
+            ], text=True))
+            self.assertEqual(second["enqueued"], [])
+            self.assertEqual(second["skipped"], ["gh-77"])
 
 
 if __name__ == "__main__":

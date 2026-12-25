@@ -1,5 +1,5 @@
 bundle: jacobin
-version: 0.4.0
+version: 0.6.0
 members:
   # Paths resolve relative to this manifest file's directory.
   - name: jacobin-scope
