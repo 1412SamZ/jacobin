@@ -42,6 +42,28 @@ python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
   run gh-12 --repo . --worktree-root /tmp/jacobin-worktrees \
   --worker-model codex --worker-cmd-json '["pipeline/wrappers/codex_worker.sh"]' \
   --reviewers-json '[{"name":"rev-1","model":"claude","cmd":["pipeline/wrappers/claude_reviewer.sh"]}]'
+
+# 5. Run on ANY business repo using a custom Skill/pack as the reviewer card
+python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
+  run app-1 --repo /path/to/app-repo --worktree-root /tmp/app-worktrees \
+  --worker-model gemini --worker-cmd-json '["/path/to/worker.sh"]' \
+  --reviewer-card /path/to/jacobin/packs/connectivity/jacobin-connectivity-review/SKILL.md \
+  --g1-cmd-json '["./scripts/check.sh"]' \
+  --reviewers-json '[{"name":"codex-rv","model":"codex","cmd":["/path/to/jacobin/pipeline/wrappers/codex_reviewer.sh"]}]'
+
+# 6. Standalone blind review of an existing branch / PR diff (no Worker step)
+python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
+  review-diff --repo /path/to/app-repo --base-ref origin/main \
+  --title "Review PR #2" --author-model gemini \
+  --reviewer-card /path/to/jacobin/pipeline/cards/reviewer.md \
+  --g1-output-file /tmp/g1.txt \
+  --reviewers-json '[{"name":"codex-rv","model":"codex","cmd":["/path/to/jacobin/pipeline/wrappers/codex_reviewer.sh"]}]'
+
+# 7. Opt-in multi-worker batch run (defaults to --max-workers 1; each task gets its own git worktree)
+python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
+  run-batch iss-1 iss-2 --max-workers 2 --repo /path/to/app-repo --worktree-root /tmp/app-worktrees \
+  --worker-model gemini --worker-cmd-json '["/path/to/worker.sh"]' \
+  --reviewers-json '[{"name":"codex-rv","model":"codex","cmd":["/path/to/jacobin/pipeline/wrappers/codex_reviewer.sh"]}]'
 ```
 
 ## Notes

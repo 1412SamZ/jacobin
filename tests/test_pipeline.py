@@ -271,6 +271,102 @@ class GateAndPipelineTest(unittest.TestCase):
             self.assertEqual(out["reason"], "review_rounds_exceeded")
             self.assertEqual(out["rounds"], 3)
 
+    def test_universal_cards_and_review_diff_on_business_repo(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            biz = tmp / "biz-app"
+            biz.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=biz, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=biz, check=True)
+            subprocess.run(["git", "config", "user.name", "Test User"], cwd=biz, check=True)
+            (biz / "net.py").write_text("def connect():\n    return 'v1'\n", encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=biz, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=biz, check=True, capture_output=True)
+
+            # Custom external Skill reviewer card + worker card (not inside biz-app!)
+            ext_worker_card = tmp / "ext-worker.md"
+            ext_worker_card.write_text("# Custom Business Worker Card\n", encoding="utf-8")
+            ext_rev_card = tmp / "ext-reviewer.md"
+            ext_rev_card.write_text("# Custom Connectivity Skill Card\n", encoding="utf-8")
+            g1_file = tmp / "g1.txt"
+            g1_file.write_text("UNIT_TESTS=PASS\n", encoding="utf-8")
+
+            worker = [sys.executable, "-c", (
+                "from pathlib import Path; import os; "
+                "assert Path(os.environ['JACOBIN_ROLE_CARD']).name == 'ext-worker.md'; "
+                "p = Path(os.environ['JACOBIN_WORKTREE']) / 'net.py'; "
+                "p.write_text('def connect():\\n    return \"v2\"\\n', encoding='utf-8')"
+            )]
+            rv_cmd = [sys.executable, "-c", (
+                "from pathlib import Path; import os; "
+                "assert Path(os.environ['JACOBIN_ROLE_CARD']).name == 'ext-reviewer.md'; "
+                "assert 'v2' in Path(os.environ['JACOBIN_DIFF_FILE']).read_text(encoding='utf-8'); "
+                "print('APPROVE\\n- P2 | net.py:2 | ok | none | none')"
+            )]
+
+            state = tmp / "state"
+            wts = tmp / "wts"
+            subprocess.check_call([sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "enqueue", "biz-1", "--title", "Speed up connect"], stdout=subprocess.DEVNULL)
+            out_run = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "run", "biz-1",
+                "--repo", str(biz), "--worktree-root", str(wts),
+                "--worker-model", "gemini",
+                "--worker-card", str(ext_worker_card),
+                "--reviewer-card", str(ext_rev_card),
+                "--g1-cmd-json", json.dumps([sys.executable, "-c", "print('G1=OK')"]),
+                "--worker-cmd-json", json.dumps(worker),
+                "--reviewers-json", json.dumps([{"name": "codex", "model": "codex", "cmd": rv_cmd}]),
+            ], text=True))
+            self.assertEqual(out_run["state"], "draft_pr")
+            self.assertEqual(out_run["reviewer"], "codex:codex")
+
+            # Standalone review-diff on a feature branch commit
+            subprocess.run(["git", "checkout", "-b", "feat/net-v2"], cwd=biz, check=True, capture_output=True)
+            (biz / "net.py").write_text("def connect():\n    return 'v2'\n", encoding="utf-8")
+            subprocess.run(["git", "commit", "-am", "v2"], cwd=biz, check=True, capture_output=True)
+            out_diff = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "review-diff",
+                "--repo", str(biz), "--base-ref", "main", "--title", "Review net v2",
+                "--author-model", "gemini",
+                "--reviewer-card", str(ext_rev_card),
+                "--g1-output-file", str(g1_file),
+                "--reviewers-json", json.dumps([{"name": "codex", "model": "codex", "cmd": rv_cmd}]),
+            ], text=True))
+            self.assertEqual(out_diff["state"], "reviewed")
+            self.assertEqual(out_diff["verdict"], "APPROVE")
+            self.assertEqual(out_diff["reviewer"], "codex:codex")
+
+    def test_run_batch_isolated_parallel_worktrees(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = make_temp_repo(tmp)
+            state = tmp / "state"
+            wts = tmp / "wts"
+            worker = [sys.executable, "-c", (
+                "from pathlib import Path; import os, time; "
+                "k = os.environ['JACOBIN_ISSUE_KEY']; "
+                "time.sleep(0.2); "
+                "(Path(os.environ['JACOBIN_WORKTREE']) / f'note_{k}.md').write_text(f'# {k}\\n', encoding='utf-8')"
+            )]
+            reviewers = [{"name": "rv", "model": "other-model", "cmd": [sys.executable, "-c", "print('APPROVE')"]}]
+            for k in ("par-1", "par-2"):
+                subprocess.check_call([sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "enqueue", k, "--title", k, "--max-wip", "4"], stdout=subprocess.DEVNULL)
+            out = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "run-batch", "par-1", "par-2",
+                "--repo", str(repo), "--worktree-root", str(wts),
+                "--max-workers", "2",
+                "--worker-model", "gemini", "--worker-cmd-json", json.dumps(worker),
+                "--g1-cmd-json", json.dumps([sys.executable, "-c", "print('G1=OK')"]),
+                "--reviewers-json", json.dumps(reviewers),
+            ], text=True))
+            self.assertEqual(out["state"], "completed")
+            self.assertEqual(out["max_workers"], 2)
+            self.assertEqual([r["state"] for r in out["results"]], ["draft_pr", "draft_pr"])
+            self.assertNotEqual(out["results"][0]["patch_path"], out["results"][1]["patch_path"])
+            self.assertIn("note_par-1.md", Path(out["results"][0]["patch_path"]).read_text(encoding="utf-8"))
+            self.assertIn("note_par-2.md", Path(out["results"][1]["patch_path"]).read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()
