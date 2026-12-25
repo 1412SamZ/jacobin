@@ -7,7 +7,7 @@
 - 已启用私有库时，任务前读 `index.yaml` 一次，最多套用 1 张匹配且 `validated` 的方法卡。
 - 终态（`accepted / failed / blocked / not_reproduced`）且确有新实测教训时，脱敏写入 1 条（不存原始日志/凭据）：
   `learning.py record <scope>` ← stdin JSON：`{"task","state","evidence","note","method?","skill?","baseline?","gap?"}`。
-- 仅当因果证据明确指向 Skill 规则问题时同时填写 `skill + baseline + gap`。
+- **归属规则**：业务项目的问题（代码、UI、配置、性能缺陷）归业务项目仓库；Skill 自己的问题（规则漏判、误触发、门禁缺失）才归 `jacobin` 并同时填写 `skill + baseline + gap`；两者都有时分开提。
 
 ## 维护窗口（独立授权，最多 10 分钟）
 

@@ -29,7 +29,8 @@ Jacobin 是工程协作入口，不亲自实现业务功能。只按需加载成
 1. **单人指令优先**：用户要求“单 Agent / 不用子 Agent”时零子 Agent 执行。否则按 `jacobin-scope` 的边界决定是否派工；只在汇报中计数**实际成功创建/复用**的子 Agent。
 2. **保留原文与范围**：引用当前需求原文，不把示例或上轮任务当目标（参考 [example-scope.md](../jacobin-methodology/references/example-scope.md)）。
 3. **证据优先**：缺基线、分母或运行证据时严禁称 `passed` / `validated` / `improved`，老实标 `unknown`。
-4. **交付清单**：当前需求与解释、启用/不适用的成员、范围与验收产物、验证层级证据、未决 `unknown`、下一次最省成本检查及最终结论（`accepted / conditional / failed / blocked`）。
+4. **问题归属分流（不混仓）**：业务代码/UI/性能/配置缺陷 → 只提给**业务项目仓库**；Skill 规则漏判、误触发、门禁缺失或过拟合 → 只提给 **`jacobin` 仓库**；两者都有时拆开分别提，不混进同一个 PR。
+5. **交付清单**：当前需求与解释、启用/不适用的成员、范围与验收产物、验证层级证据、未决 `unknown`、下一次最省成本检查及最终结论（`accepted / conditional / failed / blocked`）。
 
 ## 旁路学习与复盘（按需加载）
 
