@@ -4,6 +4,10 @@ set -euo pipefail
 # Blind cross-model Reviewer wrapper for pipeline/orchestrator.py (Codex CLI).
 # Must run on a different model/vendor than the author/worker.
 # Reads ONLY role/skill card, Issue/PR title & body, G1 output, and git diff.
+if ! command -v codex >/dev/null 2>&1; then
+  echo "SKIP: 'codex' CLI is not installed." >&2
+  exit 1
+fi
 : "${JACOBIN_ISSUE_TITLE:?missing JACOBIN_ISSUE_TITLE}"
 
 CARD_TEXT="First line MUST be exactly APPROVE or REQUEST_CHANGES."
