@@ -231,6 +231,114 @@ def parse_reviewers(spec: str | None) -> list[dict]:
     return data
 
 
+def run_cross_review(
+    reviewer_list: list[dict],
+    *,
+    author_model: str,
+    cwd: Path,
+    issue_key: str,
+    title: str,
+    body: str,
+    body_file: Path,
+    reviewer_card: Path | None,
+    diff_text: str,
+    diff_file: Path,
+    g1_output: str,
+    g1_file: Path,
+    round_num: int,
+    timeout: int,
+) -> tuple[str | None, str | None, str]:
+    """Run independent cross-model blind review, skipping the author model."""
+    norm_author = author_model.strip().lower()
+    card_str = str(reviewer_card) if (reviewer_card and reviewer_card.is_file()) else ""
+    for rv in reviewer_list:
+        rv_model = str(rv.get("model", "")).strip()
+        if not rv_model or rv_model.lower() == norm_author:
+            continue
+        rv_env = {
+            "JACOBIN_ISSUE_KEY": issue_key,
+            "JACOBIN_ISSUE_TITLE": title,
+            "JACOBIN_ISSUE_BODY_FILE": str(body_file),
+            "JACOBIN_ROLE_CARD": card_str,
+            "JACOBIN_DIFF_FILE": str(diff_file),
+            "JACOBIN_G1_FILE": str(g1_file),
+            "JACOBIN_ROUND": str(round_num),
+        }
+        if len(body.encode("utf-8")) <= 32_768:
+            rv_env["JACOBIN_ISSUE_BODY"] = body
+        if len(diff_text.encode("utf-8")) <= 32_768:
+            rv_env["JACOBIN_DIFF"] = diff_text
+        if len(g1_output.encode("utf-8")) <= 32_768:
+            rv_env["JACOBIN_G1_OUTPUT"] = g1_output
+        r_res = run_cmd(rv["cmd"], cwd=cwd, env_extra=rv_env, timeout=timeout)
+        if r_res.returncode != 0:
+            continue
+        parsed = parse_review_verdict(r_res.stdout)
+        if parsed is None:
+            continue
+        return parsed, f"{rv.get('name', 'reviewer')}:{rv_model}", r_res.stdout.strip()
+    return None, None, ""
+
+
+def review_diff(
+    state_dir: Path,
+    repo: Path,
+    *,
+    base_ref: str,
+    title: str,
+    body: str = "",
+    author_model: str = "unspecified",
+    reviewer_card: Path | None = None,
+    reviewers: list[dict] | None = None,
+    g1_output: str = "",
+    timeout: int = 300,
+) -> dict:
+    """Run standalone blind review against `git diff <base_ref>...HEAD` on any repo."""
+    diff_res = run_cmd(["git", "diff", f"{base_ref}...HEAD"], cwd=repo)
+    if diff_res.returncode != 0:
+        diff_res = run_cmd(["git", "diff", base_ref], cwd=repo)
+    diff_text = diff_res.stdout
+    if not diff_text.strip():
+        return {"state": "blocked", "reason": "empty_diff"}
+
+    run_dir = state_dir / "reviews" / f"{int(time.time())}"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    body_file = run_dir / "body.md"
+    body_file.write_text(body, encoding="utf-8")
+    diff_file = run_dir / "diff.patch"
+    diff_file.write_text(diff_text, encoding="utf-8")
+    g1_file = run_dir / "g1.txt"
+    g1_file.write_text(g1_output, encoding="utf-8")
+
+    card = reviewer_card.resolve() if reviewer_card else (repo / "pipeline" / "cards" / "reviewer.md")
+    verdict, reviewer_used, feedback = run_cross_review(
+        reviewers or [],
+        author_model=author_model,
+        cwd=repo,
+        issue_key="diff-review",
+        title=title,
+        body=body,
+        body_file=body_file,
+        reviewer_card=card,
+        diff_text=diff_text,
+        diff_file=diff_file,
+        g1_output=g1_output,
+        g1_file=g1_file,
+        round_num=1,
+        timeout=timeout,
+    )
+    if verdict is None:
+        return {"state": "blocked", "reason": "no_available_cross_reviewer"}
+    return {
+        "state": "reviewed",
+        "verdict": verdict,
+        "reviewer": reviewer_used,
+        "reviewer_card": str(card) if card.is_file() else "",
+        "feedback": feedback,
+        "diff_bytes": len(diff_text.encode("utf-8")),
+    }
+
+
 def process_task(
     db: sqlite3.Connection,
     repo: Path,
@@ -241,6 +349,8 @@ def process_task(
     base_ref: str = "HEAD",
     worker_cmd: list[str] | None = None,
     worker_model: str = "unspecified",
+    worker_card_path: Path | None = None,
+    reviewer_card_path: Path | None = None,
     reviewers: list[dict] | None = None,
     g1_cmd: list[str] | None = None,
     g2_cmd: list[str] | None = None,
@@ -267,7 +377,7 @@ def process_task(
             set_state(db, issue_key, "blocked", events_jsonl=events_jsonl, block_reason="worker_cmd_not_configured")
             return {"issue_key": issue_key, "state": "blocked", "reason": "worker_cmd_not_configured"}
 
-        worker_card = repo / "pipeline" / "cards" / "worker.md"
+        worker_card = worker_card_path.resolve() if worker_card_path else (repo / "pipeline" / "cards" / "worker.md")
         run_dir = state_dir / "runs" / issue_key / f"r{current_round}"
         run_dir.mkdir(parents=True, exist_ok=True)
         body_file = run_dir / "issue-body.md"
@@ -317,45 +427,23 @@ def process_task(
 
         # 3. Cross-model blind review with fallback chain (skip same model as worker)
         set_state(db, issue_key, "cross_review", events_jsonl=events_jsonl, detail=f"round={current_round}")
-        verdict = None
-        reviewer_used = None
-        last_feedback = ""
-        reviewer_card = repo / "pipeline" / "cards" / "reviewer.md"
-        norm_worker_model = worker_model.strip().lower()
-        for rv in reviewer_list:
-            rv_model = str(rv.get("model", "")).strip()
-            if not rv_model or rv_model.lower() == norm_worker_model:
-                continue
-            rv_env = {
-                "JACOBIN_ISSUE_KEY": issue_key,
-                "JACOBIN_ISSUE_TITLE": row["title"],
-                "JACOBIN_ISSUE_BODY_FILE": str(body_file),
-                "JACOBIN_ROLE_CARD": str(reviewer_card) if reviewer_card.is_file() else "",
-                "JACOBIN_DIFF_FILE": str(diff_file),
-                "JACOBIN_G1_FILE": str(g1_file),
-                "JACOBIN_ROUND": str(current_round),
-            }
-            if len(row["body"].encode("utf-8")) <= 32_768:
-                rv_env["JACOBIN_ISSUE_BODY"] = row["body"]
-            if len(diff_text.encode("utf-8")) <= 32_768:
-                rv_env["JACOBIN_DIFF"] = diff_text
-            if len(g1_output.encode("utf-8")) <= 32_768:
-                rv_env["JACOBIN_G1_OUTPUT"] = g1_output
-            r_res = run_cmd(
-                rv["cmd"],
-                cwd=wt,
-                env_extra=rv_env,
-                timeout=timeout,
-            )
-            if r_res.returncode != 0:
-                continue
-            parsed = parse_review_verdict(r_res.stdout)
-            if parsed is None:
-                continue
-            verdict = parsed
-            reviewer_used = f"{rv.get('name', 'reviewer')}:{rv_model}"
-            last_feedback = r_res.stdout.strip()
-            break
+        reviewer_card = reviewer_card_path.resolve() if reviewer_card_path else (repo / "pipeline" / "cards" / "reviewer.md")
+        verdict, reviewer_used, last_feedback = run_cross_review(
+            reviewer_list,
+            author_model=worker_model,
+            cwd=wt,
+            issue_key=issue_key,
+            title=row["title"],
+            body=row["body"],
+            body_file=body_file,
+            reviewer_card=reviewer_card,
+            diff_text=diff_text,
+            diff_file=diff_file,
+            g1_output=g1_output,
+            g1_file=g1_file,
+            round_num=current_round,
+            timeout=timeout,
+        )
 
         if verdict is None:
             set_state(db, issue_key, "blocked", events_jsonl=events_jsonl, block_reason="no_available_cross_reviewer")
@@ -448,9 +536,22 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--base-ref", default="HEAD")
     p_run.add_argument("--worker-model", default="unspecified")
     p_run.add_argument("--worker-cmd-json", default=None)
+    p_run.add_argument("--worker-card", type=Path, default=None, help="Optional custom worker prompt/skill card path")
+    p_run.add_argument("--reviewer-card", type=Path, default=None, help="Optional custom reviewer skill/pack card path")
     p_run.add_argument("--reviewers-json", default=None)
     p_run.add_argument("--g1-cmd-json", default=None)
     p_run.add_argument("--g2-cmd-json", default=None)
+
+    p_rev = sub.add_parser("review-diff", help="Standalone blind review of git diff on any repository")
+    p_rev.add_argument("--repo", type=Path, required=True)
+    p_rev.add_argument("--base-ref", default="origin/main")
+    p_rev.add_argument("--title", required=True)
+    p_rev.add_argument("--body", default="")
+    p_rev.add_argument("--author-model", default="unspecified")
+    p_rev.add_argument("--reviewer-card", type=Path, default=None)
+    p_rev.add_argument("--reviewers-json", required=True)
+    p_rev.add_argument("--g1-output-file", type=Path, default=None)
+    p_rev.add_argument("--timeout", type=int, default=300)
 
     p_st = sub.add_parser("status")
     p_st.add_argument("--issue-key", default=None)
@@ -479,10 +580,26 @@ def main(argv: list[str] | None = None) -> int:
                 base_ref=args.base_ref,
                 worker_cmd=json.loads(args.worker_cmd_json) if args.worker_cmd_json else None,
                 worker_model=args.worker_model,
+                worker_card_path=args.worker_card,
+                reviewer_card_path=args.reviewer_card,
                 reviewers=parse_reviewers(args.reviewers_json),
                 g1_cmd=json.loads(args.g1_cmd_json) if args.g1_cmd_json else None,
                 g2_cmd=json.loads(args.g2_cmd_json) if args.g2_cmd_json else None,
                 events_jsonl=args.events_jsonl,
+            )
+        elif args.cmd == "review-diff":
+            g1_out = args.g1_output_file.read_text(encoding="utf-8") if (args.g1_output_file and args.g1_output_file.is_file()) else ""
+            out = review_diff(
+                args.state_dir.resolve(),
+                args.repo.resolve(),
+                base_ref=args.base_ref,
+                title=args.title,
+                body=args.body,
+                author_model=args.author_model,
+                reviewer_card=args.reviewer_card,
+                reviewers=parse_reviewers(args.reviewers_json),
+                g1_output=g1_out,
+                timeout=args.timeout,
             )
         else:
             q = "SELECT issue_key, state, round, reviewer_used, g2_status, block_reason, patch_path FROM tasks"
