@@ -25,9 +25,9 @@
 | App 启动必现 `SIGTRAP / _swift_task_checkIsolatedSwift` | Swift 6 下 `@MainActor` 类把闭包直接传给 `NWProtocolTLS` / `NWBrowser` / `NWConnection`，回调在后台队列执行 | 所有网络回调工厂收进 `nonisolated private static func`，加静态扫描门禁 |
 | TCP 能连但 TLS 握手全部超时 | `tick()` 扫日志与 `NWListener` 共用同一串行队列，且热循环每行新建两个 `ISO8601DateFormatter` | 复用静态 formatter + 扫描拆到独立 `scanQueue`，只对 `.ready` 连接推送 |
 | 每次重编服务端首次 TLS 握手卡死 `8s+`，健康握手也要 `~23ms` | macOS `SecPKCS12Import` 默认写入登录钥匙串，重编后新签名哈希触发 `SecurityAgent` 密码弹窗且每次签名走 `securityd` IPC | macOS 15+ 传入 `kSecImportToMemoryOnly: true`；实测健康 TLSv1.3 首帧 `22.6–24.0ms → 2.5–2.7ms`（`n=5`） |
-| 死主地址切到 USB 耗时 `~6.8s` | 串行瀑布拨号（`6s` 超时 + `0.8s` 等待） | Happy Eyeballs `150ms` 错峰竞速；回环死主切换实测 `158.6ms`（相对 `6.8s` 约 `42.9×`） |
+| 死主地址切到活备地址慢 | 串行瀑布拨号配置了 `6s` 超时 + `0.8s` 等待 | Happy Eyeballs `150ms` 错峰竞速；回环死主切换实测 `158.6ms`（真实 USB 同口径对比倍数仍为 `unknown`） |
 | 服务端重启后客户端表面“已连接”但画面永不更新 | 服务端没解析 `resume`，重启后 `seq` 从 1 起被客户端按 `seq <= lastSeq` 静默丢弃 | 服务端解析 `resume` + `seq` 持久化与 fast-forward；连重启 5 次 E2E `0/5` 卡死 |
-| 读取 SQLite 元数据时标题偶发变空 | WAL 活跃写入期间普通 `SQLITE_OPEN_READONLY` 返回 `SQLITE_CANTOPEN (14)` 冲掉内存映射 | 加 `busy_timeout` + `mode=ro&immutable=1` 只读回退 + 保留上次非空缓存 |
+| 读取 SQLite 元数据时标题偶发变空 | WAL 活跃写入期间普通 `SQLITE_OPEN_READONLY` 返回 `SQLITE_CANTOPEN (14)` 冲掉内存映射 | 活库用只读 + `busy_timeout` + 保留上次非空缓存（或显式复制一致快照后只读）；**`immutable=1` 仅限确认不会并发写入的静态快照** |
 | 第三方热点下伴生手表长时间刷不出/装不上 | 热点隔离伴生发现，导致调试器拿不到手表 UDID、描述文件缺设备 | 改用 iPhone 本机热点或普通路由器 Wi-Fi + USB + 蓝牙；配齐 UDID 后直推安装 |
 
 ## 4. 怎么验证（最小命令清单）
