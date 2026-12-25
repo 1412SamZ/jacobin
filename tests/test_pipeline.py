@@ -476,7 +476,10 @@ class GateAndPipelineTest(unittest.TestCase):
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 _ = self.rfile.read(length)
-                body = json.dumps({"choices": [{"message": {"content": "APPROVE\n- P2 | a.py:1 | ok | none | none"}}]}).encode("utf-8")
+                body = json.dumps({
+                    "choices": [{"message": {"content": "APPROVE\n- P2 | a.py:1 | ok | none | none\ngap=style-nit | owner=business"}}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 35},
+                }).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -491,18 +494,187 @@ class GateAndPipelineTest(unittest.TestCase):
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         try:
-            env = {**clean_env, "KIMI_API_KEY": "test-dummy", "JACOBIN_ISSUE_TITLE": "Test", "JACOBIN_DIFF": "+x=1"}
-            res_ok = subprocess.run(
-                [sys.executable, "-B", str(helper), "--provider", "kimi", "--base-url", f"http://127.0.0.1:{port}/v1"],
-                env=env,
-                text=True,
-                capture_output=True,
-            )
-            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
-            self.assertTrue(res_ok.stdout.startswith("APPROVE"))
+            with tempfile.TemporaryDirectory() as td:
+                usage_path = Path(td) / "usage.json"
+                env = {
+                    **clean_env,
+                    "KIMI_API_KEY": "test-dummy",
+                    "JACOBIN_ISSUE_TITLE": "Test",
+                    "JACOBIN_DIFF": "+x=1",
+                    "JACOBIN_USAGE_FILE": str(usage_path),
+                }
+                res_ok = subprocess.run(
+                    [sys.executable, "-B", str(helper), "--provider", "kimi", "--base-url", f"http://127.0.0.1:{port}/v1"],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+                self.assertTrue(res_ok.stdout.startswith("APPROVE"))
+                self.assertIn("gap=style-nit | owner=business", res_ok.stdout)
+                usage = json.loads(usage_path.read_text(encoding="utf-8"))
+                self.assertEqual(usage, {"tokens_in": 120, "tokens_out": 35, "source": "api_usage"})
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_usage_gap_recording_and_legacy_migration(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            # 1) Legacy DB without PR #7 columns upgrades cleanly
+            legacy_state = tmp / "legacy"
+            legacy_state.mkdir()
+            db_path = legacy_state / "pipeline.sqlite3"
+            old_db = sqlite3.connect(db_path)
+            old_db.execute(
+                "CREATE TABLE tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, issue_key TEXT NOT NULL UNIQUE, "
+                "title TEXT NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL, round INTEGER NOT NULL DEFAULT 0, "
+                "worktree_path TEXT, branch TEXT, reviewer_used TEXT, g2_status TEXT NOT NULL DEFAULT 'needs_measurement', "
+                "block_reason TEXT, patch_path TEXT, updated_at REAL NOT NULL)"
+            )
+            old_db.commit()
+            old_db.close()
+
+            st = json.loads(subprocess.check_output(
+                [sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(legacy_state), "status"],
+                text=True,
+            ))
+            self.assertEqual(st, [])
+
+            # 2) Run with worker (no usage -> unknown) + reviewer (api_usage -> partial) + gap metadata
+            repo = make_temp_repo(tmp)
+            state = tmp / "state"
+            wts = tmp / "wts"
+            worker = tmp / "worker.py"
+            worker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os; from pathlib import Path\n"
+                "p = Path(os.environ['JACOBIN_WORKTREE']) / 'README.md'\n"
+                "p.write_text(p.read_text(encoding='utf-8') + '\\nEdit\\n', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            worker.chmod(0o755)
+            rev = tmp / "rev.py"
+            rev.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os; from pathlib import Path\n"
+                "Path(os.environ['JACOBIN_USAGE_FILE']).write_text(json.dumps({'tokens_in': 200, 'tokens_out': 50, 'source': 'api_usage'}), encoding='utf-8')\n"
+                "print('APPROVE\\n- P2 | README.md:1 | ok | none | none\\ngap=missing-doc-note | owner=skill')\n",
+                encoding="utf-8",
+            )
+            rev.chmod(0o755)
+            subprocess.check_call(
+                [sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "enqueue", "iss-meta", "--title", "Meta test"],
+                stdout=subprocess.DEVNULL,
+            )
+            out = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "run", "iss-meta",
+                "--repo", str(repo), "--worktree-root", str(wts),
+                "--worker-model", "antigravity", "--worker-cmd-json", json.dumps([str(worker)]),
+                "--reviewers-json", json.dumps([{"name": "codex-rv", "model": "codex", "cmd": [str(rev)]}]),
+            ], text=True))
+            self.assertEqual(out["state"], "draft_pr")
+            self.assertEqual(out["gap"], "missing-doc-note")
+            self.assertEqual(out["owner"], "skill")
+            self.assertEqual(out["tokens_in"], 200)
+            self.assertEqual(out["tokens_out"], 50)
+            self.assertEqual(out["token_source"], "partial")
+            self.assertGreaterEqual(out["wall_ms"], 0)
+
+    def test_retro_check_pr_sync_gap_clusters_and_batch_threshold(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            state = tmp / "state"
+            subprocess.check_call(
+                [sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "status"],
+                stdout=subprocess.DEVNULL,
+            )
+            db = sqlite3.connect(state / "pipeline.sqlite3")
+            now = 1_700_000_000.0
+            rows = [
+                # open PR -> must be ignored!
+                ("pr-open", "Open draft", "SECRET_BODY_DO_NOT_LEAK", "draft_pr", 1, "r", "needs_measurement", "", "", "wrong-pr-base", "skill", "https://example.test/pr/1", "open", 100, None, None, "unknown", now),
+                # merged (positive) + closed (negative) with same gap+owner (2 total < 3)
+                ("pr-merged", "Merged PR", "secret", "draft_pr", 1, "r", "needs_measurement", "", "", "wrong-pr-base", "skill", "https://example.test/pr/2", "open", 120, 100, 20, "api_usage", now),
+                ("pr-closed", "Closed PR", "secret", "draft_pr", 2, "r", "needs_measurement", "", "", "wrong-pr-base", "skill", "https://example.test/pr/3", "open", 150, None, None, "unknown", now),
+                # same gap but DIFFERENT owner (business) -> must NOT mix with skill!
+                ("biz-1", "Biz bug", "secret", "blocked", 3, "r", "needs_measurement", "review_rounds_exceeded:3", "", "wrong-pr-base", "business", "", "", 80, None, None, "unknown", now),
+                # coarse block_reason without semantic gap -> must NOT trigger gap cluster
+                ("coarse-1", "Coarse A", "secret", "blocked", 3, "r", "needs_measurement", "review_rounds_exceeded:3", "", "", "unclear", "", "", 50, None, None, "unknown", now),
+                ("coarse-2", "Coarse B", "secret", "blocked", 3, "r", "needs_measurement", "review_rounds_exceeded:3", "", "", "unclear", "", "", 50, None, None, "unknown", now),
+            ]
+            db.executemany(
+                "INSERT INTO tasks(issue_key,title,body,state,round,reviewer_used,g2_status,block_reason,patch_path,"
+                "gap,owner,pr_url,pr_state,wall_ms,tokens_in,tokens_out,token_source,updated_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                rows,
+            )
+            db.commit()
+            db.close()
+
+            fake_gh = tmp / "fake_gh.py"
+            fake_gh.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "url = sys.argv[3]\n"
+                "if url.endswith('/2'): print(json.dumps({'state': 'MERGED', 'mergedAt': '2026-12-25T00:00:00Z'}))\n"
+                "elif url.endswith('/3'): print(json.dumps({'state': 'CLOSED', 'mergedAt': None}))\n"
+                "else: print(json.dumps({'state': 'OPEN', 'mergedAt': None}))\n",
+                encoding="utf-8",
+            )
+            fake_gh.chmod(0o755)
+
+            # 1) Only 2 skill occurrences of wrong-pr-base (open ignored, business separate) -> below_threshold
+            r1 = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "retro-check", "--sync-pr-states", "--gh-bin", str(fake_gh),
+                "--min-gap-count", "3", "--min-batch-size", "10",
+            ], text=True))
+            self.assertFalse(r1["trigger"])
+            self.assertEqual(r1["ignored_open_prs"], 1)
+            self.assertEqual(r1["pr_sync"]["merged"], ["pr-merged"])
+            self.assertEqual(r1["pr_sync"]["closed"], ["pr-closed"])
+            self.assertEqual(r1["pr_sync"]["open"], ["pr-open"])
+            self.assertNotIn("snapshot_path", r1)
+
+            # 2) Add 3rd finalized (blocked) sample for (wrong-pr-base, skill) -> triggers & writes redacted snapshot
+            db = sqlite3.connect(state / "pipeline.sqlite3")
+            db.execute(
+                "INSERT INTO tasks(issue_key,title,body,state,round,reviewer_used,g2_status,block_reason,patch_path,"
+                "gap,owner,pr_url,pr_state,wall_ms,tokens_in,tokens_out,token_source,updated_at) "
+                "VALUES('blk-3','Third base issue','SECRET_BODY_DO_NOT_LEAK','blocked',3,'r','needs_measurement',"
+                "'review_rounds_exceeded:3','','wrong-pr-base','skill','','',90,40,10,'api_usage',?)",
+                (now + 1000.0,),
+            )
+            db.commit()
+            db.close()
+
+            r2 = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "retro-check", "--min-gap-count", "3", "--min-batch-size", "10", "--mark-reviewed",
+            ], text=True))
+            self.assertTrue(r2["trigger"])
+            self.assertEqual(len(r2["gap_clusters"]), 1)
+            cl = r2["gap_clusters"][0]
+            self.assertEqual((cl["gap"], cl["owner"], cl["count"]), ("wrong-pr-base", "skill", 3))
+            self.assertEqual((cl["positive"], cl["negative"], cl["blocked"]), (1, 1, 1))
+            self.assertEqual(r2["cost_summary"]["tokens_in"], 140)
+            self.assertEqual(r2["cost_summary"]["tokens_out"], 30)
+            self.assertEqual(r2["cost_summary"]["known_token_tasks"], 2)
+            snap_text = Path(r2["snapshot_path"]).read_text(encoding="utf-8")
+            self.assertNotIn("SECRET_BODY_DO_NOT_LEAK", snap_text)
+
+            # 3) Immediately re-running after --mark-reviewed stays quiet (0 re-trigger)
+            r3 = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "retro-check", "--min-gap-count", "3", "--min-batch-size", "10",
+            ], text=True))
+            self.assertFalse(r3["trigger"])
+            self.assertEqual(r3["new_finalized"], 0)
 
 
 if __name__ == "__main__":

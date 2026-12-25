@@ -37,6 +37,7 @@ trap 'rm -f "$OUT_FILE"' EXIT
 ## Blind Review Verdict Contract
 - Your VERY FIRST non-empty line MUST be strictly `APPROVE` or `REQUEST_CHANGES` (no markdown, no preamble).
 - Follow with at most 5 bullets: `severity | file:line | issue | counterexample | minimal fix`.
+- Optionally append one final line when a clear defect pattern exists: `gap=<short-kebab-slug> | owner=business|skill|unclear`.
 - Base findings strictly on the diff, title/body, and G1 output below. Do NOT modify files.
 
 EOF

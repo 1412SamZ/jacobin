@@ -25,9 +25,24 @@ import threading
 import time
 
 ISSUE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+GAP_LINE_RE = re.compile(
+    r"^\s*(?:[-*]\s*)?gap\s*=\s*([a-z0-9][a-z0-9_-]{0,63})\s*\|\s*owner\s*=\s*(business|skill|unclear)\s*$",
+    re.IGNORECASE,
+)
 MAX_REVIEW_ROUNDS = 2
 WORKTREE_LOCK = threading.Lock()
 EVENTS_LOCK = threading.Lock()
+
+TASKS_MIGRATIONS = (
+    ("gap", "TEXT NOT NULL DEFAULT ''"),
+    ("owner", "TEXT NOT NULL DEFAULT 'unclear'"),
+    ("pr_url", "TEXT NOT NULL DEFAULT ''"),
+    ("pr_state", "TEXT NOT NULL DEFAULT ''"),
+    ("wall_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("tokens_in", "INTEGER"),
+    ("tokens_out", "INTEGER"),
+    ("token_source", "TEXT NOT NULL DEFAULT 'unknown'"),
+)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -43,6 +58,14 @@ CREATE TABLE IF NOT EXISTS tasks (
   g2_status TEXT NOT NULL DEFAULT 'needs_measurement',
   block_reason TEXT,
   patch_path TEXT,
+  gap TEXT NOT NULL DEFAULT '',
+  owner TEXT NOT NULL DEFAULT 'unclear',
+  pr_url TEXT NOT NULL DEFAULT '',
+  pr_state TEXT NOT NULL DEFAULT '',
+  wall_ms INTEGER NOT NULL DEFAULT 0,
+  tokens_in INTEGER,
+  tokens_out INTEGER,
+  token_source TEXT NOT NULL DEFAULT 'unknown',
   updated_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS events (
@@ -52,6 +75,12 @@ CREATE TABLE IF NOT EXISTS events (
   state TEXT NOT NULL,
   round INTEGER NOT NULL,
   detail TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS retro_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts REAL NOT NULL,
+  finalized_count INTEGER NOT NULL,
+  summary_json TEXT NOT NULL
 );
 """
 
@@ -70,6 +99,10 @@ def open_db(state_dir: Path) -> sqlite3.Connection:
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
+    existing_cols = {r[1] for r in db.execute("PRAGMA table_info(tasks)").fetchall()}
+    for col_name, col_def in TASKS_MIGRATIONS:
+        if col_name not in existing_cols:
+            db.execute(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}")
     return db
 
 
@@ -345,6 +378,61 @@ def parse_review_verdict(output: str) -> str | None:
     return None
 
 
+def parse_review_meta(output: str) -> tuple[str, str]:
+    """Extract optional trailing `gap=<slug> | owner=business|skill|unclear` metadata."""
+    gap, owner = "", "unclear"
+    for line in output.splitlines():
+        match = GAP_LINE_RE.match(line)
+        if match:
+            gap = match.group(1).lower()
+            owner = match.group(2).lower()
+    return gap, owner
+
+
+def _is_nonneg_int(val: object) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val >= 0
+
+
+def read_usage_file(path: Path | None) -> tuple[int | None, int | None, str]:
+    """Read real token usage JSON emitted by a wrapper; never fabricates estimates."""
+    if path is None or not path.is_file():
+        return None, None, "unknown"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None, "unknown"
+    if not isinstance(data, dict):
+        return None, None, "unknown"
+    tin, tout, src = data.get("tokens_in"), data.get("tokens_out"), data.get("source")
+    if src not in ("api_usage", "cli_json") or not (_is_nonneg_int(tin) and _is_nonneg_int(tout)):
+        return None, None, "unknown"
+    return int(tin), int(tout), str(src)
+
+
+def new_usage_acc() -> dict:
+    return {"has_known": False, "has_unknown": False, "sources": set(), "tokens_in": 0, "tokens_out": 0}
+
+
+def accumulate_usage(acc: dict, tin: int | None, tout: int | None, src: str) -> None:
+    if tin is not None and tout is not None and src in ("api_usage", "cli_json"):
+        acc["has_known"] = True
+        acc["sources"].add(src)
+        acc["tokens_in"] += tin
+        acc["tokens_out"] += tout
+    else:
+        acc["has_unknown"] = True
+
+
+def finalize_usage(acc: dict) -> tuple[int | None, int | None, str]:
+    if not acc["has_known"]:
+        return None, None, "unknown"
+    if acc["has_unknown"]:
+        return int(acc["tokens_in"]), int(acc["tokens_out"]), "partial"
+    if len(acc["sources"]) == 1:
+        return int(acc["tokens_in"]), int(acc["tokens_out"]), next(iter(acc["sources"]))
+    return int(acc["tokens_in"]), int(acc["tokens_out"]), "mixed"
+
+
 def parse_reviewers(spec: str | None) -> list[dict]:
     """Parse JSON list of {name, model, cmd:[...]} reviewer definitions."""
     if not spec:
@@ -371,10 +459,14 @@ def run_cross_review(
     g1_file: Path,
     round_num: int,
     timeout: int,
+    usage_file: Path | None = None,
+    meta_out: dict | None = None,
 ) -> tuple[str | None, str | None, str]:
     """Run independent cross-model blind review, skipping the author model."""
     norm_author = author_model.strip().lower()
     card_str = str(reviewer_card) if (reviewer_card and reviewer_card.is_file()) else ""
+    usage_acc = new_usage_acc()
+    total_wall_ms = 0
     for rv in reviewer_list:
         rv_model = str(rv.get("model", "")).strip()
         if not rv_model or rv_model.lower() == norm_author:
@@ -388,19 +480,51 @@ def run_cross_review(
             "JACOBIN_G1_FILE": str(g1_file),
             "JACOBIN_ROUND": str(round_num),
         }
+        if usage_file is not None:
+            usage_file.unlink(missing_ok=True)
+            rv_env["JACOBIN_USAGE_FILE"] = str(usage_file)
         if len(body.encode("utf-8")) <= 32_768:
             rv_env["JACOBIN_ISSUE_BODY"] = body
         if len(diff_text.encode("utf-8")) <= 32_768:
             rv_env["JACOBIN_DIFF"] = diff_text
         if len(g1_output.encode("utf-8")) <= 32_768:
             rv_env["JACOBIN_G1_OUTPUT"] = g1_output
+        t0 = time.monotonic()
         r_res = run_cmd(rv["cmd"], cwd=cwd, env_extra=rv_env, timeout=timeout)
+        total_wall_ms += int((time.monotonic() - t0) * 1000)
+        tin, tout, src = read_usage_file(usage_file)
         if r_res.returncode != 0:
+            if tin is not None:
+                accumulate_usage(usage_acc, tin, tout, src)
             continue
         parsed = parse_review_verdict(r_res.stdout)
         if parsed is None:
+            if tin is not None:
+                accumulate_usage(usage_acc, tin, tout, src)
             continue
+        accumulate_usage(usage_acc, tin, tout, src)
+        gap, owner = parse_review_meta(r_res.stdout)
+        if meta_out is not None:
+            f_tin, f_tout, f_src = finalize_usage(usage_acc)
+            meta_out.update({
+                "wall_ms": total_wall_ms,
+                "tokens_in": f_tin,
+                "tokens_out": f_tout,
+                "token_source": f_src,
+                "gap": gap,
+                "owner": owner,
+            })
         return parsed, f"{rv.get('name', 'reviewer')}:{rv_model}", r_res.stdout.strip()
+    if meta_out is not None:
+        f_tin, f_tout, f_src = finalize_usage(usage_acc)
+        meta_out.update({
+            "wall_ms": total_wall_ms,
+            "tokens_in": f_tin,
+            "tokens_out": f_tout,
+            "token_source": f_src,
+            "gap": "",
+            "owner": "unclear",
+        })
     return None, None, ""
 
 
@@ -496,6 +620,10 @@ def process_task(
     current_round = int(row["round"])
     reviewer_list = reviewers or []
     g1_argv = g1_cmd or [sys.executable, "-B", "scripts/check_skills.py"]
+    usage_acc = new_usage_acc()
+    total_wall_ms = int(row["wall_ms"] or 0)
+    last_gap = str(row["gap"] or "")
+    last_owner = str(row["owner"] or "unclear")
 
     while True:
         current_round += 1
@@ -511,6 +639,8 @@ def process_task(
         body_file.write_text(row["body"], encoding="utf-8")
         feedback_file = run_dir / "review-feedback.md"
         feedback_file.write_text(review_feedback, encoding="utf-8")
+        worker_usage_file = run_dir / "worker-usage.json"
+        worker_usage_file.unlink(missing_ok=True)
         worker_env = {
             "JACOBIN_ISSUE_KEY": issue_key,
             "JACOBIN_ISSUE_TITLE": row["title"],
@@ -519,32 +649,50 @@ def process_task(
             "JACOBIN_ROUND": str(current_round),
             "JACOBIN_ROLE_CARD": str(worker_card) if worker_card.is_file() else "",
             "JACOBIN_REVIEW_FEEDBACK_FILE": str(feedback_file),
+            "JACOBIN_USAGE_FILE": str(worker_usage_file),
         }
         if len(row["body"].encode("utf-8")) <= 32_768:
             worker_env["JACOBIN_ISSUE_BODY"] = row["body"]
         if len(review_feedback.encode("utf-8")) <= 32_768:
             worker_env["JACOBIN_REVIEW_FEEDBACK"] = review_feedback
+        t0 = time.monotonic()
         w_res = run_cmd(
             worker_cmd,
             cwd=wt,
             env_extra=worker_env,
             timeout=timeout,
         )
+        total_wall_ms += int((time.monotonic() - t0) * 1000)
+        w_tin, w_tout, w_src = read_usage_file(worker_usage_file)
+        accumulate_usage(usage_acc, w_tin, w_tout, w_src)
+        f_tin, f_tout, f_src = finalize_usage(usage_acc)
         if w_res.returncode != 0:
-            set_state(db, issue_key, "blocked", events_jsonl=events_jsonl, block_reason=f"worker_failed:{w_res.returncode}")
+            set_state(
+                db, issue_key, "blocked", events_jsonl=events_jsonl,
+                block_reason=f"worker_failed:{w_res.returncode}",
+                wall_ms=total_wall_ms, tokens_in=f_tin, tokens_out=f_tout, token_source=f_src,
+            )
             return {"issue_key": issue_key, "state": "blocked", "reason": "worker_failed"}
 
         # 2. Cheap deterministic gate G1 BEFORE expensive cross-model review
         set_state(db, issue_key, "gate_g1", events_jsonl=events_jsonl, detail="running G1 static/budget/guardrail gate")
         g1_res = run_cmd(g1_argv, cwd=wt, timeout=timeout)
         if g1_res.returncode != 0:
-            set_state(db, issue_key, "blocked", events_jsonl=events_jsonl, block_reason="gate_g1_failed", detail=g1_res.stderr[:180] or g1_res.stdout[:180])
+            set_state(
+                db, issue_key, "blocked", events_jsonl=events_jsonl,
+                block_reason="gate_g1_failed", detail=g1_res.stderr[:180] or g1_res.stdout[:180],
+                wall_ms=total_wall_ms, tokens_in=f_tin, tokens_out=f_tout, token_source=f_src,
+            )
             return {"issue_key": issue_key, "state": "blocked", "reason": "gate_g1_failed"}
 
         g1_output = (g1_res.stdout + ("\n" + g1_res.stderr if g1_res.stderr else "")).strip()[-4000:]
         diff_text = capture_worktree_diff(wt, base_ref)
         if not diff_text.strip():
-            set_state(db, issue_key, "blocked", events_jsonl=events_jsonl, block_reason="empty_diff")
+            set_state(
+                db, issue_key, "blocked", events_jsonl=events_jsonl,
+                block_reason="empty_diff",
+                wall_ms=total_wall_ms, tokens_in=f_tin, tokens_out=f_tout, token_source=f_src,
+            )
             return {"issue_key": issue_key, "state": "blocked", "reason": "empty_diff"}
 
         diff_file = run_dir / "diff.patch"
@@ -555,6 +703,7 @@ def process_task(
         # 3. Cross-model blind review with fallback chain (skip same model as worker)
         set_state(db, issue_key, "cross_review", events_jsonl=events_jsonl, detail=f"round={current_round}")
         reviewer_card = reviewer_card_path.resolve() if reviewer_card_path else (repo / "pipeline" / "cards" / "reviewer.md")
+        rv_meta: dict = {}
         verdict, reviewer_used, last_feedback = run_cross_review(
             reviewer_list,
             author_model=worker_model,
@@ -570,10 +719,23 @@ def process_task(
             g1_file=g1_file,
             round_num=current_round,
             timeout=timeout,
+            usage_file=run_dir / "reviewer-usage.json",
+            meta_out=rv_meta,
         )
+        total_wall_ms += int(rv_meta.get("wall_ms", 0))
+        accumulate_usage(usage_acc, rv_meta.get("tokens_in"), rv_meta.get("tokens_out"), str(rv_meta.get("token_source", "unknown")))
+        f_tin, f_tout, f_src = finalize_usage(usage_acc)
+        if rv_meta.get("gap"):
+            last_gap = str(rv_meta["gap"])
+            last_owner = str(rv_meta.get("owner", "unclear"))
 
         if verdict is None:
-            set_state(db, issue_key, "blocked", events_jsonl=events_jsonl, block_reason="no_available_cross_reviewer")
+            set_state(
+                db, issue_key, "blocked", events_jsonl=events_jsonl,
+                block_reason="no_available_cross_reviewer",
+                gap=last_gap, owner=last_owner,
+                wall_ms=total_wall_ms, tokens_in=f_tin, tokens_out=f_tout, token_source=f_src,
+            )
             return {"issue_key": issue_key, "state": "blocked", "reason": "no_available_cross_reviewer"}
 
         if verdict == "REQUEST_CHANGES":
@@ -584,9 +746,15 @@ def process_task(
                     "blocked",
                     events_jsonl=events_jsonl,
                     reviewer_used=reviewer_used,
+                    gap=last_gap,
+                    owner=last_owner,
+                    wall_ms=total_wall_ms,
+                    tokens_in=f_tin,
+                    tokens_out=f_tout,
+                    token_source=f_src,
                     block_reason=f"review_rounds_exceeded:{current_round}",
                 )
-                return {"issue_key": issue_key, "state": "blocked", "reason": "review_rounds_exceeded", "rounds": current_round}
+                return {"issue_key": issue_key, "state": "blocked", "reason": "review_rounds_exceeded", "rounds": current_round, "gap": last_gap, "owner": last_owner}
             review_feedback = last_feedback
             continue
 
@@ -596,7 +764,12 @@ def process_task(
         if g2_cmd:
             g2_res = run_cmd(g2_cmd, cwd=wt, timeout=timeout)
             if g2_res.returncode != 0:
-                set_state(db, issue_key, "blocked", events_jsonl=events_jsonl, g2_status="failed", block_reason="gate_g2_failed")
+                set_state(
+                    db, issue_key, "blocked", events_jsonl=events_jsonl,
+                    g2_status="failed", block_reason="gate_g2_failed",
+                    gap=last_gap, owner=last_owner,
+                    wall_ms=total_wall_ms, tokens_in=f_tin, tokens_out=f_tout, token_source=f_src,
+                )
                 return {"issue_key": issue_key, "state": "blocked", "reason": "gate_g2_failed"}
             g2_status = "passed"
 
@@ -608,6 +781,7 @@ def process_task(
         pr_body = outbox / "pr-body.md"
         publication = "local_outbox_only (human merge required)"
         draft_pr_url = ""
+        pr_state = ""
         pr_body.write_text(
             f"# Draft PR: {row['title']}\n\n"
             f"- Issue: `{issue_key}`\n"
@@ -624,9 +798,16 @@ def process_task(
                 wt, branch, base_ref, issue_key, row["title"], pr_body, gh_bin=gh_bin, gh_repo=gh_repo, timeout=min(timeout, 120)
             )
             if not ok:
-                set_state(db, issue_key, "blocked", events_jsonl=events_jsonl, reviewer_used=reviewer_used, g2_status=g2_status, patch_path=str(patch_file), block_reason=pr_info)
+                set_state(
+                    db, issue_key, "blocked", events_jsonl=events_jsonl,
+                    reviewer_used=reviewer_used, g2_status=g2_status, patch_path=str(patch_file),
+                    gap=last_gap, owner=last_owner,
+                    wall_ms=total_wall_ms, tokens_in=f_tin, tokens_out=f_tout, token_source=f_src,
+                    block_reason=pr_info,
+                )
                 return {"issue_key": issue_key, "state": "blocked", "reason": pr_info, "patch_path": str(patch_file)}
             draft_pr_url = pr_info
+            pr_state = "open"
             publication = f"draft_pr_opened ({draft_pr_url}; human merge required)"
         set_state(
             db,
@@ -636,6 +817,14 @@ def process_task(
             reviewer_used=reviewer_used,
             g2_status=g2_status,
             patch_path=str(patch_file),
+            gap=last_gap,
+            owner=last_owner,
+            pr_url=draft_pr_url,
+            pr_state=pr_state,
+            wall_ms=total_wall_ms,
+            tokens_in=f_tin,
+            tokens_out=f_tout,
+            token_source=f_src,
             detail=f"draft_pr ready ({publication})",
         )
         result = {
@@ -646,10 +835,189 @@ def process_task(
             "reviewer": reviewer_used,
             "g2_status": g2_status,
             "patch_path": str(patch_file),
+            "gap": last_gap,
+            "owner": last_owner,
+            "wall_ms": total_wall_ms,
+            "tokens_in": f_tin,
+            "tokens_out": f_tout,
+            "token_source": f_src,
         }
         if draft_pr_url:
             result["draft_pr_url"] = draft_pr_url
+            result["pr_state"] = pr_state
         return result
+
+
+def sync_pr_states(
+    db: sqlite3.Connection,
+    *,
+    gh_bin: str = "gh",
+    gh_repo: str | None = None,
+    timeout: int = 30,
+) -> dict:
+    """Read-only poll of open Draft PRs: merged=positive, closed=negative, open=ignored."""
+    rows = db.execute(
+        "SELECT issue_key, pr_url FROM tasks WHERE pr_url != '' AND pr_state IN ('', 'open')"
+    ).fetchall()
+    merged: list[str] = []
+    closed: list[str] = []
+    still_open: list[str] = []
+    errors: list[str] = []
+    for row in rows:
+        argv = [gh_bin, "pr", "view", row["pr_url"], "--json", "state,mergedAt"]
+        if gh_repo:
+            argv.extend(["--repo", gh_repo])
+        try:
+            res = subprocess.run(argv, text=True, capture_output=True, timeout=timeout)
+            if res.returncode != 0:
+                errors.append(f"{row['issue_key']}: {(res.stderr or res.stdout).strip()[:120]}")
+                continue
+            data = json.loads(res.stdout or "{}")
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            errors.append(f"{row['issue_key']}: {exc}")
+            continue
+        raw_state = str(data.get("state", "")).upper()
+        if data.get("mergedAt") or raw_state == "MERGED":
+            db.execute(
+                "UPDATE tasks SET pr_state='merged', updated_at=? WHERE issue_key=?",
+                (time.time(), row["issue_key"]),
+            )
+            merged.append(row["issue_key"])
+        elif raw_state == "CLOSED":
+            db.execute(
+                "UPDATE tasks SET pr_state='closed', updated_at=? WHERE issue_key=?",
+                (time.time(), row["issue_key"]),
+            )
+            closed.append(row["issue_key"])
+        else:
+            db.execute(
+                "UPDATE tasks SET pr_state='open' WHERE issue_key=?",
+                (row["issue_key"],),
+            )
+            still_open.append(row["issue_key"])
+    db.commit()
+    return {"checked": len(rows), "merged": merged, "closed": closed, "open": still_open, "errors": errors}
+
+
+def retro_check(
+    db: sqlite3.Connection,
+    state_dir: Path,
+    *,
+    min_gap_count: int = 3,
+    min_batch_size: int = 5,
+    sync_pr: bool = False,
+    gh_bin: str = "gh",
+    gh_repo: str | None = None,
+    mark_reviewed: bool = False,
+) -> dict:
+    """Deterministic threshold gate for waking jacobin-methodology (zero AI cost below threshold).
+
+    Evidence policy:
+    - `pr_state = 'merged'` -> positive sample
+    - `pr_state = 'closed'` (unmerged) -> negative sample
+    - `state = 'blocked'` -> blocked sample
+    - `pr_state = 'open'` or unpushed local draft_pr -> ignored
+    """
+    pr_sync = sync_pr_states(db, gh_bin=gh_bin, gh_repo=gh_repo) if sync_pr else None
+    last_ts = float(db.execute("SELECT coalesce(max(ts), 0.0) FROM retro_runs").fetchone()[0])
+    ignored_open = int(db.execute("SELECT count(*) FROM tasks WHERE pr_state='open'").fetchone()[0])
+    rows = db.execute(
+        """SELECT issue_key, title, state, round, reviewer_used, g2_status, block_reason,
+                  gap, owner, pr_state, wall_ms, tokens_in, tokens_out, token_source, updated_at
+             FROM tasks
+            WHERE pr_state IN ('merged', 'closed') OR state = 'blocked'
+            ORDER BY updated_at ASC"""
+    ).fetchall()
+
+    def _entry(r: sqlite3.Row) -> dict:
+        sample = "positive" if r["pr_state"] == "merged" else ("negative" if r["pr_state"] == "closed" else "blocked")
+        return {
+            "issue_key": r["issue_key"],
+            "title": r["title"],
+            "sample": sample,
+            "state": r["state"],
+            "round": int(r["round"] or 0),
+            "reviewer_used": r["reviewer_used"] or "",
+            "g2_status": r["g2_status"] or "needs_measurement",
+            "block_reason": r["block_reason"] or "",
+            "gap": r["gap"] or "",
+            "owner": r["owner"] or "unclear",
+            "pr_state": r["pr_state"] or "",
+            "wall_ms": int(r["wall_ms"] or 0),
+            "tokens_in": r["tokens_in"],
+            "tokens_out": r["tokens_out"],
+            "token_source": r["token_source"] or "unknown",
+            "updated_at": float(r["updated_at"]),
+        }
+
+    finalized = [_entry(r) for r in rows]
+    new_finalized = [e for e in finalized if e["updated_at"] > last_ts]
+
+    # Cluster strictly by semantic (gap, owner); never cluster empty gaps or mix owners.
+    clusters_map: dict[tuple[str, str], list[dict]] = {}
+    for e in finalized:
+        if e["gap"]:
+            clusters_map.setdefault((e["gap"], e["owner"]), []).append(e)
+    gap_clusters = [
+        {
+            "gap": gap,
+            "owner": owner,
+            "count": len(items),
+            "samples": [i["issue_key"] for i in items],
+            "positive": sum(1 for i in items if i["sample"] == "positive"),
+            "negative": sum(1 for i in items if i["sample"] == "negative"),
+            "blocked": sum(1 for i in items if i["sample"] == "blocked"),
+        }
+        for (gap, owner), items in sorted(clusters_map.items())
+        if len(items) >= min_gap_count and any(i["updated_at"] > last_ts for i in items)
+    ]
+
+    has_friction = any(e["sample"] in ("negative", "blocked") or e["round"] > 1 for e in new_finalized)
+    batch_trigger = len(new_finalized) >= min_batch_size and has_friction
+    known_tokens = [e for e in finalized if e["tokens_in"] is not None and e["tokens_out"] is not None]
+    cost_summary = {
+        "total_wall_ms": sum(e["wall_ms"] for e in finalized),
+        "known_token_tasks": len(known_tokens),
+        "unknown_token_tasks": len(finalized) - len(known_tokens),
+        "tokens_in": sum(e["tokens_in"] for e in known_tokens) if known_tokens else None,
+        "tokens_out": sum(e["tokens_out"] for e in known_tokens) if known_tokens else None,
+    }
+
+    trigger = bool(gap_clusters or batch_trigger)
+    out: dict = {
+        "trigger": trigger,
+        "reason": "threshold_met" if trigger else "below_threshold",
+        "ignored_open_prs": ignored_open,
+        "finalized_total": len(finalized),
+        "new_finalized": len(new_finalized),
+        "gap_clusters": gap_clusters,
+        "batch_trigger": batch_trigger,
+        "cost_summary": cost_summary,
+    }
+    if pr_sync is not None:
+        out["pr_sync"] = pr_sync
+    if not trigger:
+        return out
+
+    retro_dir = state_dir / "retro"
+    retro_dir.mkdir(parents=True, exist_ok=True)
+    snap_path = retro_dir / f"retro-{int(time.time() * 1000)}.json"
+    snapshot = {
+        "generated_at": time.time(),
+        "gap_clusters": gap_clusters,
+        "batch_trigger": batch_trigger,
+        "cost_summary": cost_summary,
+        "new_finalized_tasks": new_finalized,
+    }
+    snap_path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+    out["snapshot_path"] = str(snap_path)
+    if mark_reviewed:
+        db.execute(
+            "INSERT INTO retro_runs(ts, finalized_count, summary_json) VALUES(?,?,?)",
+            (time.time(), len(finalized), json.dumps({"gap_clusters": len(gap_clusters), "batch_trigger": batch_trigger})),
+        )
+        db.commit()
+    return out
 
 
 def run_batch(
@@ -806,6 +1174,14 @@ def main(argv: list[str] | None = None) -> int:
     p_rev.add_argument("--g1-output-file", type=Path, default=None)
     p_rev.add_argument("--timeout", type=int, default=300)
 
+    p_retro = sub.add_parser("retro-check", help="Deterministic threshold check for waking jacobin-methodology")
+    p_retro.add_argument("--min-gap-count", type=int, default=3)
+    p_retro.add_argument("--min-batch-size", type=int, default=5)
+    p_retro.add_argument("--sync-pr-states", action="store_true", help="Read-only gh pr view check (merged=+, closed=-, open=ignored)")
+    p_retro.add_argument("--gh-bin", default="gh")
+    p_retro.add_argument("--gh-repo", default=None)
+    p_retro.add_argument("--mark-reviewed", action="store_true", help="Advance retro checkpoint after snapshot generation")
+
     p_st = sub.add_parser("status")
     p_st.add_argument("--issue-key", default=None)
 
@@ -901,8 +1277,22 @@ def main(argv: list[str] | None = None) -> int:
                 g1_output=g1_out,
                 timeout=args.timeout,
             )
+        elif args.cmd == "retro-check":
+            out = retro_check(
+                db,
+                args.state_dir.resolve(),
+                min_gap_count=args.min_gap_count,
+                min_batch_size=args.min_batch_size,
+                sync_pr=args.sync_pr_states,
+                gh_bin=args.gh_bin,
+                gh_repo=args.gh_repo,
+                mark_reviewed=args.mark_reviewed,
+            )
         else:
-            q = "SELECT issue_key, state, round, reviewer_used, g2_status, block_reason, patch_path FROM tasks"
+            q = (
+                "SELECT issue_key, state, round, reviewer_used, g2_status, block_reason, "
+                "gap, owner, pr_url, pr_state, wall_ms, tokens_in, tokens_out, token_source, patch_path FROM tasks"
+            )
             params: tuple = ()
             if args.issue_key:
                 q += " WHERE issue_key=?"

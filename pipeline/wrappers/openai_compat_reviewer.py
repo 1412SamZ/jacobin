@@ -52,7 +52,8 @@ def build_prompt() -> str:
         f"{card}\n\n"
         "## Blind Review Verdict Contract\n"
         "- First non-empty line MUST be strictly APPROVE or REQUEST_CHANGES.\n"
-        "- Follow with at most 5 bullets: severity | file:line | issue | counterexample | minimal fix.\n\n"
+        "- Follow with at most 5 bullets: severity | file:line | issue | counterexample | minimal fix.\n"
+        "- Optionally append one final line when a clear defect pattern exists: gap=<short-kebab-slug> | owner=business|skill|unclear.\n\n"
         f"## Change / Issue\nTitle: {title}\nBody:\n{body}\n\n"
         f"## G1 Gate Output\n{g1}\n\n"
         f"## Git Diff\n{diff}\n"
@@ -96,6 +97,22 @@ def main(argv: list[str] | None = None) -> int:
         content = data["choices"][0]["message"]["content"]
         if not isinstance(content, str) or not content.strip():
             raise ValueError("empty or non-string review content")
+        usage_file = os.environ.get("JACOBIN_USAGE_FILE", "")
+        usage = data.get("usage")
+        if usage_file and isinstance(usage, dict):
+            tin = usage.get("prompt_tokens")
+            tout = usage.get("completion_tokens")
+            if (
+                isinstance(tin, int) and not isinstance(tin, bool) and tin >= 0
+                and isinstance(tout, int) and not isinstance(tout, bool) and tout >= 0
+            ):
+                try:
+                    Path(usage_file).write_text(
+                        json.dumps({"tokens_in": tin, "tokens_out": tout, "source": "api_usage"}),
+                        encoding="utf-8",
+                    )
+                except OSError:
+                    pass
     except (urllib.error.URLError, TimeoutError, OSError, KeyError, IndexError, TypeError, ValueError) as exc:
         print(f"ERROR: {args.provider} review request failed: {exc}", file=sys.stderr)
         return 1

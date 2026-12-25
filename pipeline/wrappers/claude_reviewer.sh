@@ -32,6 +32,7 @@ PROMPT="${CARD_TEXT}
 ## Blind Review Verdict Contract
 - First non-empty line MUST be strictly APPROVE or REQUEST_CHANGES.
 - Follow with at most 5 bullets: severity | file:line | issue | counterexample | minimal fix.
+- Optionally append one final line when a clear defect pattern exists: gap=<short-kebab-slug> | owner=business|skill|unclear.
 
 ## Issue
 Title: $JACOBIN_ISSUE_TITLE
