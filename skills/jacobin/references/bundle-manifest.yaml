@@ -24,3 +24,6 @@ optional_packs:
   - name: jacobin-review
     path: ../../../packs/android-automotive/jacobin-review
     role: Android display domain review
+  - name: jacobin-connectivity-review
+    path: ../../../packs/connectivity/jacobin-connectivity-review
+    role: multi-device connectivity and transport review

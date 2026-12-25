@@ -1,0 +1,4 @@
+interface:
+  display_name: "Connectivity & Multi-Device Review"
+  short_description: "审查多设备互联的连接速度、断链恢复、状态收敛与安全边界，沉淀实测架构坑"
+  default_prompt: "请按 jacobin-connectivity-review 六维清单审查这段多设备连接逻辑，只列有 file:line、反例和验证方法的发现，不要无基线虚标提速或稳定性倍数。"

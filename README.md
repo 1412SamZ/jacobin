@@ -49,7 +49,7 @@ $jacobin 只排查这个回归，不改代码，到了预算还没复现就停�
 
 如果只是普通项目开发，不用管下面两个可选部分。
 
-- **可选领域包** [jacobin-review](packs/android-automotive/jacobin-review/SKILL.md) 只负责审查 Android Automotive 车机显示代码，已移出默认核心包。只有做车机显示项目时才需要单独复制它。
+- **可选领域包** [jacobin-review](packs/android-automotive/jacobin-review/SKILL.md)（Android Automotive 车机显示审查）和 [jacobin-connectivity-review](packs/connectivity/jacobin-connectivity-review/SKILL.md)（多设备互联通信审查与实测坑沉淀），均不在默认核心包内，按项目需要单独复制即可。
 - **可选自动化流水线** [pipeline/README.md](pipeline/README.md) 用外层 Python 和 SQLite 管任务队列、`git worktree` 独立目录、跨模型盲审和自动检查，不再全靠 AI 自己记进度。运行静态门禁和护栏检查直接执行 `python3 -B scripts/check_skills.py`。
 
 ## 这版改了什么（相对于旧版 8 个默认包）
