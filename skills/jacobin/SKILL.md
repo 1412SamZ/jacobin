@@ -19,7 +19,8 @@ Jacobin coordinates the work; it does not implement features or fixes on its own
 | `jacobin-coordination` | 1:1 Skill-Agent ownership, structured handoffs, event logs, and collaboration cost |
 | `jacobin-methodology` | Discover, review, version, and reuse methods |
 | `jacobin-upgrader` | Baselines, run traces, comparison, attribution, and regression-gated Skill improvement |
-| `jacobin-review` | Android Automotive display review only; emit `not_applicable` and stop when that domain is absent |
+
+Optional domain pack (not part of the default core bundle): `packs/android-automotive/jacobin-review` (Android Automotive display review only; emit `not_applicable` and stop when that domain is absent).
 
 ## Default routing
 
@@ -56,7 +57,7 @@ jacobin-scope
 
 `jacobin-defect` owns the diagnostic record and stopping rules, not code ownership. Keep the same task ID, defect record version, budget counters and acceptance contract across any handoff. A diagnosis-only request stops before editing. On exhaustion report `not_reproduced` or `blocked` and stop; neither means fixed. Only confirmed gates with complete evidence can close the defect. A tenfold diff reduction is an optimization target only, never a release gate.
 
-Use `jacobin-review` only when the request contains Android Automotive display code or an explicit request for that review. Do not use it as a generic Web, Python, network, or product reviewer.
+Use the optional `packs/android-automotive/jacobin-review` pack only when the request contains Android Automotive display code or an explicit request for that review. Do not use it as a generic Web, Python, network, or product reviewer.
 
 ## Low-priority learning
 

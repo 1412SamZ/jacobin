@@ -13,7 +13,10 @@ Jacobin 是一套 Codex 工程协作 Skills。它先弄清这次要改什么，�
 | [jacobin-coordination](skills/jacobin-coordination/SKILL.md) | 有派工需求且工具可用时，明确 Agent 职责、读写范围、交接与回传证据。 |
 | [jacobin-methodology](skills/jacobin-methodology/SKILL.md) | 复盘流程，评审、版本化和沉淀可复用方法。 |
 | [jacobin-upgrader](skills/jacobin-upgrader/SKILL.md) | 用基线、可比样例和回归门槛评估 Skill 的变更。 |
-| [jacobin-review](skills/jacobin-review/SKILL.md) | 仅审查 Android Automotive 显示链路，不是通用代码审查。 |
+
+可选扩展包（不计入默认通用核心）：
+
+- [jacobin-review](packs/android-automotive/jacobin-review/SKILL.md)：仅审查 Android Automotive 显示链路，不是通用代码审查。
 
 Jacobin 负责组织流程，写代码和跑测试由获授权的 Codex Agent 完成。无派工工具时可以由主 Agent 完成，不强制多 Agent。Bug 耗尽预算仍未复现时，只报告未复现或阻塞，不宣称修好；把初版修复 diff 尽量缩到约 1/10 是优化目标，不是验收门槛。
 
@@ -26,7 +29,7 @@ Jacobin 负责组织流程，写代码和跑测试由获授权的 Codex Agent �
 
 ## 在 Codex 中使用
 
-把 [`skills/`](skills/) 下的 **8 个目录**一同复制到 Codex 使用的 Skills 目录，保持它们并列。通常是 `~/.codex/skills`；如果设置了 `CODEX_HOME`，则是 `$CODEX_HOME/skills`。不要只复制入口，也不要直接覆盖已有同名版本，先对比本地改动。然后打开新的 Codex 会话，输入 `$jacobin`。
+把 [`skills/`](skills/) 下的 **7 个核心目录**一同复制到 Codex 使用的 Skills 目录，保持它们并列。通常是 `~/.codex/skills`；如果设置了 `CODEX_HOME`，则是 `$CODEX_HOME/skills`。仅在做 Android Automotive 显示审查时额外复制 [`packs/android-automotive/jacobin-review`](packs/android-automotive/jacobin-review/)。不要只复制入口，也不要直接覆盖已有同名版本，先对比本地改动。然后打开新的 Codex 会话，输入 `$jacobin`。
 
 在没有同名 Skills 的环境里，可以从本仓库根目录运行以下 Bash 命令。发现已有同名目录时会停止：
 
