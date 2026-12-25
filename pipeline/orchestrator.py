@@ -13,6 +13,7 @@ Design:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 from pathlib import Path
@@ -20,10 +21,13 @@ import re
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 
 ISSUE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 MAX_REVIEW_ROUNDS = 2
+WORKTREE_LOCK = threading.Lock()
+EVENTS_LOCK = threading.Lock()
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -62,8 +66,9 @@ def open_db(state_dir: Path) -> sqlite3.Connection:
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     if (state_dir.stat().st_mode & 0o077) != 0:
         os.chmod(state_dir, 0o700)
-    db = sqlite3.connect(state_dir / "pipeline.sqlite3")
+    db = sqlite3.connect(state_dir / "pipeline.sqlite3", timeout=15.0)
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
     db.executescript(SCHEMA)
     return db
 
@@ -93,8 +98,9 @@ def emit_event(
             "round": round_num,
             "detail": safe_detail,
         }
-        with events_jsonl.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        with EVENTS_LOCK:
+            with events_jsonl.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
 def set_state(
@@ -180,21 +186,22 @@ def run_cmd(argv: list[str], cwd: Path, env_extra: dict[str, str] | None = None,
 
 
 def ensure_worktree(repo: Path, worktree_root: Path, issue_key: str, base_ref: str) -> tuple[Path, str]:
-    wt = (worktree_root / issue_key).resolve()
-    branch = f"auto/{issue_key}"
-    if wt.exists():
+    with WORKTREE_LOCK:
+        wt = (worktree_root / issue_key).resolve()
+        branch = f"auto/{issue_key}"
+        if wt.exists():
+            return wt, branch
+        worktree_root.mkdir(parents=True, exist_ok=True)
+        branch_exists = run_cmd(["git", "rev-parse", "--verify", f"refs/heads/{branch}"], cwd=repo).returncode == 0
+        argv = (
+            ["git", "worktree", "add", str(wt), branch]
+            if branch_exists
+            else ["git", "worktree", "add", "-b", branch, str(wt), base_ref]
+        )
+        res = run_cmd(argv, cwd=repo)
+        if res.returncode != 0:
+            raise RuntimeError(f"git worktree add failed: {res.stderr.strip()}")
         return wt, branch
-    worktree_root.mkdir(parents=True, exist_ok=True)
-    branch_exists = run_cmd(["git", "rev-parse", "--verify", f"refs/heads/{branch}"], cwd=repo).returncode == 0
-    argv = (
-        ["git", "worktree", "add", str(wt), branch]
-        if branch_exists
-        else ["git", "worktree", "add", "-b", branch, str(wt), base_ref]
-    )
-    res = run_cmd(argv, cwd=repo)
-    if res.returncode != 0:
-        raise RuntimeError(f"git worktree add failed: {res.stderr.strip()}")
-    return wt, branch
 
 
 def capture_worktree_diff(wt: Path, base_ref: str) -> str:
@@ -511,6 +518,72 @@ def process_task(
         }
 
 
+def run_batch(
+    state_dir: Path,
+    repo: Path,
+    worktree_root: Path,
+    issue_keys: list[str],
+    *,
+    max_workers: int = 1,
+    base_ref: str = "HEAD",
+    worker_cmd: list[str] | None = None,
+    worker_model: str = "unspecified",
+    worker_card_path: Path | None = None,
+    reviewer_card_path: Path | None = None,
+    reviewers: list[dict] | None = None,
+    g1_cmd: list[str] | None = None,
+    g2_cmd: list[str] | None = None,
+    events_jsonl: Path | None = None,
+    timeout: int = 300,
+) -> dict:
+    """Run multiple queued tasks in isolated git worktrees (defaults to serial max_workers=1)."""
+    if max_workers < 1:
+        raise ValueError("max_workers must be >= 1")
+    dedup_keys: list[str] = []
+    seen: set[str] = set()
+    for raw in issue_keys:
+        key = validate_issue_key(raw)
+        if key not in seen:
+            seen.add(key)
+            dedup_keys.append(key)
+
+    if not dedup_keys:
+        return {"state": "idle", "max_workers": max_workers, "results": []}
+
+    def _run_one(key: str) -> dict:
+        tdb = open_db(state_dir)
+        try:
+            return process_task(
+                tdb,
+                repo,
+                state_dir,
+                worktree_root,
+                key,
+                base_ref=base_ref,
+                worker_cmd=worker_cmd,
+                worker_model=worker_model,
+                worker_card_path=worker_card_path,
+                reviewer_card_path=reviewer_card_path,
+                reviewers=reviewers,
+                g1_cmd=g1_cmd,
+                g2_cmd=g2_cmd,
+                events_jsonl=events_jsonl,
+                timeout=timeout,
+            )
+        finally:
+            tdb.close()
+
+    if max_workers == 1 or len(dedup_keys) == 1:
+        results = [_run_one(k) for k in dedup_keys]
+    else:
+        workers = min(max_workers, len(dedup_keys))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [pool.submit(_run_one, k) for k in dedup_keys]
+            results = [f.result() for f in as_completed(futs)]
+        results.sort(key=lambda r: r.get("issue_key", ""))
+    return {"state": "completed", "max_workers": max_workers, "results": results}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, required=True)
@@ -541,6 +614,20 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--reviewers-json", default=None)
     p_run.add_argument("--g1-cmd-json", default=None)
     p_run.add_argument("--g2-cmd-json", default=None)
+
+    p_batch = sub.add_parser("run-batch", help="Run multiple queued tasks across isolated worktrees (opt-in parallel)")
+    p_batch.add_argument("issue_keys", nargs="+")
+    p_batch.add_argument("--repo", type=Path, required=True)
+    p_batch.add_argument("--worktree-root", type=Path, required=True)
+    p_batch.add_argument("--max-workers", type=int, default=1, help="Parallel worker count (default: 1, opt-in)")
+    p_batch.add_argument("--base-ref", default="HEAD")
+    p_batch.add_argument("--worker-model", default="unspecified")
+    p_batch.add_argument("--worker-cmd-json", default=None)
+    p_batch.add_argument("--worker-card", type=Path, default=None)
+    p_batch.add_argument("--reviewer-card", type=Path, default=None)
+    p_batch.add_argument("--reviewers-json", default=None)
+    p_batch.add_argument("--g1-cmd-json", default=None)
+    p_batch.add_argument("--g2-cmd-json", default=None)
 
     p_rev = sub.add_parser("review-diff", help="Standalone blind review of git diff on any repository")
     p_rev.add_argument("--repo", type=Path, required=True)
@@ -577,6 +664,23 @@ def main(argv: list[str] | None = None) -> int:
                 args.state_dir.resolve(),
                 args.worktree_root.resolve(),
                 args.issue_key,
+                base_ref=args.base_ref,
+                worker_cmd=json.loads(args.worker_cmd_json) if args.worker_cmd_json else None,
+                worker_model=args.worker_model,
+                worker_card_path=args.worker_card,
+                reviewer_card_path=args.reviewer_card,
+                reviewers=parse_reviewers(args.reviewers_json),
+                g1_cmd=json.loads(args.g1_cmd_json) if args.g1_cmd_json else None,
+                g2_cmd=json.loads(args.g2_cmd_json) if args.g2_cmd_json else None,
+                events_jsonl=args.events_jsonl,
+            )
+        elif args.cmd == "run-batch":
+            out = run_batch(
+                args.state_dir.resolve(),
+                args.repo.resolve(),
+                args.worktree_root.resolve(),
+                args.issue_keys,
+                max_workers=args.max_workers,
                 base_ref=args.base_ref,
                 worker_cmd=json.loads(args.worker_cmd_json) if args.worker_cmd_json else None,
                 worker_model=args.worker_model,

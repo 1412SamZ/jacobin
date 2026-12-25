@@ -336,6 +336,37 @@ class GateAndPipelineTest(unittest.TestCase):
             self.assertEqual(out_diff["verdict"], "APPROVE")
             self.assertEqual(out_diff["reviewer"], "codex:codex")
 
+    def test_run_batch_isolated_parallel_worktrees(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = make_temp_repo(tmp)
+            state = tmp / "state"
+            wts = tmp / "wts"
+            worker = [sys.executable, "-c", (
+                "from pathlib import Path; import os, time; "
+                "k = os.environ['JACOBIN_ISSUE_KEY']; "
+                "time.sleep(0.2); "
+                "(Path(os.environ['JACOBIN_WORKTREE']) / f'note_{k}.md').write_text(f'# {k}\\n', encoding='utf-8')"
+            )]
+            reviewers = [{"name": "rv", "model": "other-model", "cmd": [sys.executable, "-c", "print('APPROVE')"]}]
+            for k in ("par-1", "par-2"):
+                subprocess.check_call([sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "enqueue", k, "--title", k, "--max-wip", "4"], stdout=subprocess.DEVNULL)
+            out = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "run-batch", "par-1", "par-2",
+                "--repo", str(repo), "--worktree-root", str(wts),
+                "--max-workers", "2",
+                "--worker-model", "gemini", "--worker-cmd-json", json.dumps(worker),
+                "--g1-cmd-json", json.dumps([sys.executable, "-c", "print('G1=OK')"]),
+                "--reviewers-json", json.dumps(reviewers),
+            ], text=True))
+            self.assertEqual(out["state"], "completed")
+            self.assertEqual(out["max_workers"], 2)
+            self.assertEqual([r["state"] for r in out["results"]], ["draft_pr", "draft_pr"])
+            self.assertNotEqual(out["results"][0]["patch_path"], out["results"][1]["patch_path"])
+            self.assertIn("note_par-1.md", Path(out["results"][0]["patch_path"]).read_text(encoding="utf-8"))
+            self.assertIn("note_par-2.md", Path(out["results"][1]["patch_path"]).read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

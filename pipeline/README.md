@@ -58,6 +58,12 @@ python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
   --reviewer-card /path/to/jacobin/pipeline/cards/reviewer.md \
   --g1-output-file /tmp/g1.txt \
   --reviewers-json '[{"name":"codex-rv","model":"codex","cmd":["/path/to/jacobin/pipeline/wrappers/codex_reviewer.sh"]}]'
+
+# 7. Opt-in multi-worker batch run (defaults to --max-workers 1; each task gets its own git worktree)
+python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
+  run-batch iss-1 iss-2 --max-workers 2 --repo /path/to/app-repo --worktree-root /tmp/app-worktrees \
+  --worker-model gemini --worker-cmd-json '["/path/to/worker.sh"]' \
+  --reviewers-json '[{"name":"codex-rv","model":"codex","cmd":["/path/to/jacobin/pipeline/wrappers/codex_reviewer.sh"]}]'
 ```
 
 ## Notes
