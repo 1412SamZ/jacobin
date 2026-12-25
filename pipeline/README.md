@@ -40,8 +40,8 @@ python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline enqueue iss-
 python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
   --events-jsonl ~/.jacobin-pipeline/events.jsonl \
   run gh-12 --repo . --worktree-root /tmp/jacobin-worktrees \
-  --worker-model codex --worker-cmd-json '["pipeline/wrappers/codex_worker.sh"]' \
-  --reviewers-json '[{"name":"rev-1","model":"claude","cmd":["pipeline/wrappers/claude_reviewer.sh"]}]'
+  --worker-model gemini --worker-cmd-json '["pipeline/wrappers/codex_worker.sh"]' \
+  --reviewers-json '[{"name":"codex-rv","model":"codex","cmd":["pipeline/wrappers/codex_reviewer.sh"]}]'
 
 # 5. Run on ANY business repo using a custom Skill/pack as the reviewer card
 python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
@@ -64,10 +64,14 @@ python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
   run-batch iss-1 iss-2 --max-workers 2 --repo /path/to/app-repo --worktree-root /tmp/app-worktrees \
   --worker-model gemini --worker-cmd-json '["/path/to/worker.sh"]' \
   --reviewers-json '[{"name":"codex-rv","model":"codex","cmd":["/path/to/jacobin/pipeline/wrappers/codex_reviewer.sh"]}]'
+
+# 8. Poll labeled open GitHub Issues (dry-run by default; add --execute --open-draft-pr for scheduled Draft PRs, NEVER auto-merges)
+python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
+  poll-gh --repo /path/to/app-repo --worktree-root /tmp/app-worktrees --label auto
 ```
 
 ## Notes
 
 - Wrapper scripts (`pipeline/wrappers/`) read `JACOBIN_ISSUE_TITLE`, `JACOBIN_ISSUE_BODY`, `JACOBIN_WORKTREE`, `JACOBIN_ROLE_CARD`, `JACOBIN_ROUND`, `JACOBIN_REVIEW_FEEDBACK`, `JACOBIN_DIFF`, and `JACOBIN_G1_OUTPUT` from the environment (so untrusted Issue text is never shell-interpolated).
-- `pipeline.sqlite3` is separate from `skills/jacobin/scripts/learning.py` (which stores postflight observations).
-- Tested with stub subprocesses in `tests/test_pipeline.py`; live model CLI wrappers (`codex` / `claude` / etc.) are not yet benchmarked (`needs_measurement`).
+- `pipeline.sqlite3` is the single state machine for queue, dedup, retries, and `events.jsonl` (legacy manual `record_event.py` / event schemas were removed).
+- `codex_reviewer.sh` is verified live via `review-diff`; `codex_worker.sh` and `G2` behavioral evaluation remain `needs_measurement`.

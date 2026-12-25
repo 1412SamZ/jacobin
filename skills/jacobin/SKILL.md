@@ -1,110 +1,38 @@
 ---
 name: jacobin
-description: "协调 Codex 工程交付：澄清新增或修改需求，定义可量化验收，按预算复现 Bug 和回归、核实根因与修复证据，按需协调 Agent 交接。也用于复盘工作方法和评估 Skill。"
+description: "协调工程交付：澄清范围、定义可量化验收、按预算诊断 Bug 与回归、按需派工和跨模型审查；不直接写业务代码。"
 ---
 
 # Jacobin
 
-`jacobin` is the entrypoint for a Codex engineering Skill bundle. Use it to scope a new feature or change, decide what counts as done and how to measure it, or handle a Bug with bounded reproduction, root-cause evidence, and regression verification. It can also coordinate handoffs, review reusable methods, and evaluate Skills when applicable.
+Jacobin 是工程协作入口，不亲自实现业务功能。只按需加载成员（见 [bundle-manifest.yaml](references/bundle-manifest.yaml)）：
 
-Jacobin coordinates the work; it does not implement features or fixes on its own. The authorized main Agent or assigned worker implements them. Load only the member Skills needed for the task, and keep their responsibilities separate. Find the members alongside this Skill directory using the [bundle manifest](references/bundle-manifest.yaml), whose paths are relative to the manifest file.
+| 成员 | 职责 |
+| --- | --- |
+| `jacobin-scope` | 范围、非目标、依赖、工作包、主责 |
+| `jacobin-acceptance` | 维度、指标、口径、证据分级与通过规则 |
+| `jacobin-defect` | Bug 复现预算、根因证据、最小修复审计 |
+| `jacobin-coordination` | 多 Agent 唯一主责与写入隔离（状态机归 `pipeline/orchestrator.py`） |
+| `jacobin-methodology` | 复盘与方法卡沉淀 |
+| `jacobin-upgrader` | 基线对照与回归门禁升级 Skill |
 
-## Bundle members
+可选领域包（如 `packs/android-automotive/jacobin-review`）仅在命中对应领域时加载；否则输出 `not_applicable` 并停止。
 
-| Member | Responsibility |
-|---|---|
-| `jacobin-scope` | What is in scope, out of scope, dependencies, work packages, and owners |
-| `jacobin-acceptance` | Candidate dimensions, user-confirmed acceptance, metrics, measurement methods, evidence, and pass/fail rules |
-| `jacobin-defect` | Bug/回归诊断契约、复现预算、根因证据、最小变更审计、回归验收和缺陷记录；不直接实现修复 |
-| `jacobin-coordination` | 1:1 Skill-Agent ownership, structured handoffs, event logs, and collaboration cost |
-| `jacobin-methodology` | Discover, review, version, and reuse methods |
-| `jacobin-upgrader` | Baselines, run traces, comparison, attribution, and regression-gated Skill improvement |
+## 路由
 
-Optional domain pack (not part of the default core bundle): `packs/android-automotive/jacobin-review` (Android Automotive display review only; emit `not_applicable` and stop when that domain is absent).
+- **普通需求**：`jacobin-scope` → `jacobin-acceptance` → 授权实现/验证 → 汇报。
+- **Fast Path（单人 / 0→1 / 小而可逆 / 非 Bug / 无不可逆或安全密钥或外部发布）**：一页契约（目标、非目标、可行性前置检查、方法偏差如有、三层验收与 `assumed` 项，标 `jd_research: not_applicable`）→ 最多 1 轮（≤3 问）阻塞澄清 → 直接实现并分层验收。**绝不跳过**可行性检查、方法偏差记录、`proxy` 口径和 `artifact_verified / runtime_verified / user_verified` 分层。
+- **Bug / 回归 / 偶现**：`jacobin-scope` → `jacobin-defect`（冻结复现预算与停止线）→ `jacobin-acceptance` → 授权修复 → 缺陷与回归验收。未复现记 `not_reproduced`，阻塞记 `blocked`，均不等同于修复；Diff 缩减 10× 只是优化目标，不是放行门槛。
 
-## Default routing
+## 派工与铁律
 
-For engineering work, use this route (members are conditional, not one worker apiece):
+1. **单人指令优先**：用户要求“单 Agent / 不用子 Agent”时零子 Agent 执行。否则按 `jacobin-scope` 的边界决定是否派工；只在汇报中计数**实际成功创建/复用**的子 Agent。
+2. **保留原文与范围**：引用当前需求原文，不把示例或上轮任务当目标（参考 [example-scope.md](../jacobin-methodology/references/example-scope.md)）。
+3. **证据优先**：缺基线、分母或运行证据时严禁称 `passed` / `validated` / `improved`，老实标 `unknown`。
+4. **问题归属分流（模糊不放行）**：业务代码/UI/性能/配置缺陷 → 只提给**业务项目仓库**；Skill 规则漏判、误触发、门禁缺失或过拟合 → 只提给 **`jacobin` 仓库**；两者都有时拆开分别提，不混进同一个 PR。**归属不清时先做最小只读取证尝试分清（对照报错/diff 与 Skill 原文）；仍分不清必须标 `blocked（attribution_unclear）`，不得模糊处理或接受该改动。**
+5. **交付清单**：当前需求与解释、启用/不适用的成员、范围与验收产物、验证层级证据、未决 `unknown`、下一次最省成本检查及最终结论（`accepted / conditional / failed / blocked`）。
 
-```text
-jacobin-scope
-  → jacobin-acceptance
-  → select the team (below); jacobin-coordination only if dispatch or handoffs are needed
-  → authorized implementation / verification / review
-  → primary delivery → optional bounded learning check
-```
+## 旁路学习与复盘（按需加载）
 
-**Fast Path (0→1 / solo / reversible prototype):** When all hold — single Agent or solo developer, 0→1 prototype or small reversible change, not a Bug/regression, no irreversible action / production data migration / billing / security / credentials / external publication / multi-team launch evaluation, and the user did not ask for a formal scope/JD or plan-only report — align with `jacobin-acceptance`'s small/reversible rule:
-
-```text
-1-page compact contract (scope & non-goals + feasibility preflight + method deviation if any + acceptance tiers & assumed unknowns)
-  → at most 1 blocking clarification round (≤3 questions; skip if non-blocking or user already asked to build)
-  → authorized implementation → verify by tier → primary delivery
-```
-
-Fast Path skips multi-section contract ceremony and marks `jd_research: not_applicable (<reason>)`, never rewriting draft contracts repeatedly once no blocking gap remains. It **never** skips feasibility preflight, proxy-vs-direct honesty, method-deviation records, or `artifact_verified` / `runtime_verified` / `user_verified` separation.
-
-Route by intent. For a Bug, regression, incident, intermittent failure, or an unreproduced defect, insert `jacobin-defect` after scope and before acceptance. A feature request, ordinary change or quoted example alone is not a defect. For mixed requests, isolate the defect work and its evidence; don't use a feature test to close a Bug.
-
-```text
-jacobin-scope
-  → jacobin-defect (reproduction, stopping rules, causal evidence)
-  → jacobin-acceptance (confirm separate post-fix gates before editing)
-  → authorized implementation only if requested and supported by evidence
-  → defect + acceptance verification
-  → primary delivery → optional bounded learning check
-```
-
-`jacobin-defect` owns the diagnostic record and stopping rules, not code ownership. Keep the same task ID, defect record version, budget counters and acceptance contract across any handoff. A diagnosis-only request stops before editing. On exhaustion report `not_reproduced` or `blocked` and stop; neither means fixed. Only confirmed gates with complete evidence can close the defect. A tenfold diff reduction is an optimization target only, never a release gate.
-
-Use the optional `packs/android-automotive/jacobin-review` pack only when the request contains Android Automotive display code or an explicit request for that review. Do not use it as a generic Web, Python, network, or product reviewer.
-
-## Low-priority learning
-
-For an engineering task, automatically check at start for an already authorized methodology index. At most one quick lookup; use a method by default only if it is `validated` and its trigger, scope and exclusions match. No history search or candidate reuse by default.
-
-After the primary outcome, check whether the task is terminal and has one new, useful, sanitized observation already supported by evidence. Skip for an opt-out, nonterminal or plan-only work, trivial work with no lesson, or a closing deadline. This check never blocks delivery. If eligible, [record once](references/learning-loop.md): at most one observation, one helper call, 30 seconds, and one optional final-report line. Use no extra tests, Agents, or retries. Without authorization for a private ledger, keep a useful lesson in the current response only, or omit it under budget pressure.
-
-Three comparable independent tasks with the same evidenced Skill gap can queue a candidate; ordinary tasks never launch upgrades. Only in a separate authorized maintenance window, automatically claim at most one eligible candidate and run the [bounded comparison](references/learning-loop.md). Stop on insufficient evidence, expired budget, a critical failure, or an unchanged previously attempted input. Keep the in-use Skill unchanged until gates and authorization are satisfied. No background jobs or automatic GitHub publication are implied.
-
-## Reflection abstraction levels
-
-Only for reviews, retrospectives, methodology summaries, or Skill-improvement requests, load [references/reflection-levels.md](references/reflection-levels.md) and separate `execution_review`, `skill_review`, and `transferable_abstraction`. Keep one-case principles `candidate` (not `validated`), and never silently turn a general-ideas request into Skill edits.
-
-## Who does the work?
-
-The main Agent makes the staffing decision; children do not recursively staff their own packages unless assigned orchestration explicitly. Apply these rules in order:
-
-1. **User override first.** If the user directs “single Agent”, “no subagents”, “只用一个 Agent”, “不用子 Agent”, or equivalent, do all work on the main Agent. Zero children: no creation, reuse or delegated review/testing. Judge intent, not keywords in quoted text, code or fixtures. A plan-only/no-execution request stays a plan.
-2. **Otherwise, size the team automatically.** Apply the per-package criteria in `jacobin-scope/references/multi-agent-protocol.md`: ownership and independent outcomes, dependencies/shared writes, value of parallel work or independent verification versus handoff cost. Combine tightly coupled work; small or serial tasks may need zero children. Choose bounded responsibilities before counting people; do not count Skill names, files or the main Agent. Count each reused worker only once.
-3. **Act on the decision.** When independent packages justify workers, use the available delegation tools to assign them as soon as their inputs are ready. Prefer matching idle workers; create the remaining workers as needed. State the split as an update, not an approval question. The user need not request parallelism or choose a headcount. Respect higher-priority permissions, available slots and user limits: stage packages or keep them on the main Agent; never bypass a restriction. If dispatch is unavailable/fails, state why and continue any authorized work without claiming it was delegated.
-4. **Make the result observable.** Give planned vs actually assigned child counts, each assignment's role, and any reason for a difference. Count actual children only from successful tool results (creation or reuse); never count a proposal, failed call, or the same worker twice. For a zero-child run, a single sentence giving the reason suffices.
-
-## Required behavior
-
-1. Preserve the current user request verbatim or by a stable reference before interpreting it. Do not substitute an example or fixture for the task. For illustrative examples, separate the shared requirement, sample details, and explicit limits. Check a comparable case before special-casing; restrict behavior only for explicit scope or a real domain difference. See [example-scope](../jacobin-methodology/references/example-scope.md) for the check and its boundaries.
-2. Ask only high-leverage questions, but when a concept is vague, first offer candidate dimensions, candidate metrics, candidate methods, evidence, confidence, and missing information. They remain `inferred` or `proposed` until the user confirms them.
-3. Keep scope and acceptance separate: scope decides what to do; acceptance decides what counts as done.
-4. Register each participating Agent with one primary Skill, one responsibility, and one bounded read/write domain. If the coordinator also implements or verifies, report the run as not strict 1:1.
-5. Pass versioned artifacts and structured events between members. A handoff is not an acceptance result; require acknowledgement and record rejected, blocked, superseded, and not-applicable states.
-6. Do not call a result `passed`, `validated`, or `improved` without the relevant evidence, denominator, conditions, and baseline.
-7. Do not turn a successful test fixture into a universal domain rule. Add a method to the methodology library only with trigger, scope, exclusions, evidence, and rollback.
-
-## Final report
-
-Return a compact report containing:
-
-- current request and any confirmed interpretation;
-- requested abstraction level (`execution_review`, `skill_review`, or
-  `transferable_abstraction`);
-- for a retrospective, the separation between case facts, judgments,
-  transferable principles, boundaries/counterexamples, and reusable methods;
-- members loaded and members explicitly not applicable;
-- scope and acceptance artifacts;
-- Agent registry and handoff status;
-- verification evidence and unresolved unknowns;
-- method reuse or new method candidate;
-- quality/efficiency metrics, with `unknown` where no baseline exists;
-- next cheapest check and whether the result is accepted, conditional, failed, or blocked.
-
-The bundle does not grant extra permissions, silently change user priorities, or require every task to use every member.
+- 学习闭环（默认关闭、单次 ≤30s）：见 [learning-loop.md](references/learning-loop.md)。
+- 复盘抽象分层（`execution_review / skill_review / transferable_abstraction`）：见 [reflection-levels.md](references/reflection-levels.md)。

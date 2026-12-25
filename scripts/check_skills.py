@@ -8,7 +8,7 @@ import re
 import sys
 
 GUARDRAILS = {
-    "skills/jacobin/SKILL.md": ["not_applicable"],
+    "skills/jacobin/SKILL.md": ["not_applicable", "attribution_unclear"],
     "skills/jacobin-scope/SKILL.md": ["可行性前置检查", "方法偏差记录"],
     "skills/jacobin-acceptance/SKILL.md": [
         "artifact_verified",
@@ -20,7 +20,7 @@ GUARDRAILS = {
 }
 
 CORE_MD_SKILLS = ("jacobin", "jacobin-scope", "jacobin-acceptance")
-DEFAULT_MAX_CORE_MD_BYTES = 70000  # ~10% ceiling above v0.4.0 baseline (63,656 B)
+DEFAULT_MAX_CORE_MD_BYTES = 35000  # ~25% headroom above v0.6.0 slimmed baseline (27,993 B)
 DEFAULT_MAX_CARD_LINES = 30
 
 
