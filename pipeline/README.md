@@ -1,0 +1,51 @@
+# Jacobin Deterministic Pipeline (v0.1)
+
+This optional control plane applies "deterministic script orchestration + independent cross-model blind review + thin role cards" directly to the `jacobin` Skill repository itself.
+
+## Issue Intake Policy
+
+- **Default (matching the reference pipeline)**: The repository owner creates GitHub Issues directly (screenshots + natural language), and `orchestrator.py enqueue-gh <number>` reads them read-only via `gh`.
+- **Optional helper**: `pipeline/report_issue.py` drafts a redacted Issue from observed friction (`--dry-run` by default). It never calls GitHub unless `--submit` is passed explicitly; do not wire `--submit` silently against public repositories.
+
+## Flow
+
+`enqueue` / `enqueue-gh` (SQLite dedup + `WIP <= 2`)
+→ `git worktree` isolated branch (`auto/<issue_key>`)
+→ Worker (`cards/worker.md`, 15 lines)
+→ `G1` (`scripts/check_skills.py`: frontmatter, links, Python compile, guardrails, byte budget, card limit, golden schema)
+→ cross-model Reviewer (`cards/reviewer.md`, 15 lines; skips same model as Worker, fallback chain, receives Issue + `git diff` + `JACOBIN_G1_OUTPUT`, requires `file:line` + counterexample)
+→ `REQUEST_CHANGES` retries at most 2 times (round 3 blocks)
+→ optional `G2` (`--g2-cmd`; defaults to `needs_measurement`)
+→ local outbox (`.patch` + `pr-body.md`; no auto-push, human merge required).
+
+## Usage
+
+```bash
+# 1. Check G1 gate directly
+python3 -B scripts/check_skills.py
+
+# 2. Optionally draft a redacted Issue (dry-run by default)
+python3 -B pipeline/report_issue.py \
+  --title "Add 0->1 Fast Path" \
+  --skill jacobin \
+  --gap "Repeated contract rewrites delayed prototype work" \
+  --evidence "4 draft revisions before implementation" \
+  --counterexample "Solo reversible prototype hit multi-section ceremony"
+
+# 3. Enqueue a user-created GitHub Issue (read-only gh call) or manual task
+python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline enqueue-gh 12
+python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline enqueue iss-12 --title "Clarify Fast Path"
+
+# 4. Run in an isolated worktree using the wrapper templates under pipeline/wrappers/
+python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
+  --events-jsonl ~/.jacobin-pipeline/events.jsonl \
+  run gh-12 --repo . --worktree-root /tmp/jacobin-worktrees \
+  --worker-model codex --worker-cmd-json '["pipeline/wrappers/codex_worker.sh"]' \
+  --reviewers-json '[{"name":"rev-1","model":"claude","cmd":["pipeline/wrappers/claude_reviewer.sh"]}]'
+```
+
+## Notes
+
+- Wrapper scripts (`pipeline/wrappers/`) read `JACOBIN_ISSUE_TITLE`, `JACOBIN_ISSUE_BODY`, `JACOBIN_WORKTREE`, `JACOBIN_ROLE_CARD`, `JACOBIN_ROUND`, `JACOBIN_REVIEW_FEEDBACK`, `JACOBIN_DIFF`, and `JACOBIN_G1_OUTPUT` from the environment (so untrusted Issue text is never shell-interpolated).
+- `pipeline.sqlite3` is separate from `skills/jacobin/scripts/learning.py` (which stores postflight observations).
+- Tested with stub subprocesses in `tests/test_pipeline.py`; live model CLI wrappers (`codex` / `claude` / etc.) are not yet benchmarked (`needs_measurement`).

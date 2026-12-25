@@ -1,34 +1,14 @@
 # Jacobin
 
-Jacobin 是一套 Codex 工程协作 Skills。它先弄清这次要改什么，再定义做到什么算通过；遇到 Bug 时，先定复现方法和停止条件，再用证据判断是否修好。通常从 `$jacobin` 进入，按任务加载所需成员。
+Jacobin 是一套给 AI 编程助手用的工程协作规则（Skills）。它主要管三件事。
 
-## 能做什么
+- 干活前先弄清楚要改什么，别一上来盲写。
+- 做完拿证据说话，把编译通过、模拟器或测试跑通、真机和用户实测分开汇报，没测的地方老实写 `unknown`。
+- 修 Bug 时先定复现方法和停止条件，复现不了就汇报，不瞎猜也不硬说修好了。
 
-| Skill | 职责 |
-| --- | --- |
-| [jacobin](skills/jacobin/SKILL.md) | 入口：按需求、缺陷或评估任务选择流程，衔接范围、实现和验证。 |
-| [jacobin-scope](skills/jacobin-scope/SKILL.md) | 澄清新增或修改需求，划定范围、非目标、依赖和负责人。 |
-| [jacobin-acceptance](skills/jacobin-acceptance/SKILL.md) | 把「好用」「稳定」等目标变成可测量的标准，明确样本、阈值和证据。 |
-| [jacobin-defect](skills/jacobin-defect/SKILL.md) | 区分发生频次与复现率，设复现预算、核实根因、审计最小修复、验证回归并记录结果。 |
-| [jacobin-coordination](skills/jacobin-coordination/SKILL.md) | 有派工需求且工具可用时，明确 Agent 职责、读写范围、交接与回传证据。 |
-| [jacobin-methodology](skills/jacobin-methodology/SKILL.md) | 复盘流程，评审、版本化和沉淀可复用方法。 |
-| [jacobin-upgrader](skills/jacobin-upgrader/SKILL.md) | 用基线、可比样例和回归门槛评估 Skill 的变更。 |
-| [jacobin-review](skills/jacobin-review/SKILL.md) | 仅审查 Android Automotive 显示链路，不是通用代码审查。 |
+## 快速安装（Codex）
 
-Jacobin 负责组织流程，写代码和跑测试由获授权的 Codex Agent 完成。无派工工具时可以由主 Agent 完成，不强制多 Agent。Bug 耗尽预算仍未复现时，只报告未复现或阻塞，不宣称修好；把初版修复 diff 尽量缩到约 1/10 是优化目标，不是验收门槛。
-
-## 最近更新
-
-- **复盘分层**：区分执行事实、Skill 规则问题和可迁移原则。提炼原则时写清根据、适用边界和反例。
-- **范围前置检查**：切换平台、设备或外部依赖时，先核查可行性。用户指定技术路线时，保留偏差原因和确认状态。
-- **验收分层**：区分产物、目标环境运行和用户任务；适用的关键证据不齐时，不把整体写成通过。内容删改还要核查语义不变量。
-- **交接闭环**：分派、产物就绪、回执、验证各有状态，收到不等于验收通过。需求中的例子和明确范围也要分开，见[候选方法卡](skills/jacobin-methodology/references/example-scope.md)。
-
-## 在 Codex 中使用
-
-把 [`skills/`](skills/) 下的 **8 个目录**一同复制到 Codex 使用的 Skills 目录，保持它们并列。通常是 `~/.codex/skills`；如果设置了 `CODEX_HOME`，则是 `$CODEX_HOME/skills`。不要只复制入口，也不要直接覆盖已有同名版本，先对比本地改动。然后打开新的 Codex 会话，输入 `$jacobin`。
-
-在没有同名 Skills 的环境里，可以从本仓库根目录运行以下 Bash 命令。发现已有同名目录时会停止：
+把 [`skills/`](skills/) 下的 **7 个核心目录**一起复制到你的 Skills 目录（默认 `~/.codex/skills`，设置了 `CODEX_HOME` 则是 `$CODEX_HOME/skills`）。不要覆盖本地改过的同名目录。
 
 ```bash
 (
@@ -46,22 +26,42 @@ Jacobin 负责组织流程，写代码和跑测试由获授权的 Codex Agent �
 )
 ```
 
-可以直接这样提需求：
+开一个新会话，用 `$jacobin` 起头直接提需求就行。
 
 ```text
-$jacobin 新增 PNG 导出。先拆范围和验收标准，再实现。
-$jacobin 把“提交”改成“发送”，原行为不变，只给验收方案。
-$jacobin 修这个 Bug：点击发送时偶尔提示成功，但对端没收到。先定复现预算和验证方法。
-$jacobin 只诊断这个回归，不改代码。预算到了仍未复现就汇报。
+$jacobin 做个小原型，先确认关键限制再直接写代码。
+$jacobin 把“提交”改成“发送”，其他行为不变，只给验收方案。
+$jacobin 修这个 Bug，点击发送偶尔提示成功但对端没收到。先定复现预算。
+$jacobin 只排查这个回归，不改代码，到了预算还没复现就停下来汇报。
 ```
 
-核心流程由 Codex 读取各 Skill 的 Markdown 说明。可选辅助脚本使用 Python 3；方法库校验额外需要 PyYAML，Android 显示审查的预筛脚本需要 Git。
+## 7 个核心成员分别干什么
 
-## 让经验在下次任务里有用
+| 目录 | 一句话作用 |
+| --- | --- |
+| [jacobin](skills/jacobin/SKILL.md) | 入口，判断走哪种流程，单人小原型直接走快路径 |
+| [jacobin-scope](skills/jacobin-scope/SKILL.md) | 划清做什么、不做什么、依赖和负责人 |
+| [jacobin-acceptance](skills/jacobin-acceptance/SKILL.md) | 把“好用”“稳定”“省电”拆成能测的标准和证据 |
+| [jacobin-defect](skills/jacobin-defect/SKILL.md) | 修 Bug 专用，管复现次数、根因证据和回归验收 |
+| [jacobin-coordination](skills/jacobin-coordination/SKILL.md) | 多个 AI 协作时明确各自读写范围和交接格式 |
+| [jacobin-methodology](skills/jacobin-methodology/SKILL.md) | 复盘流程，沉淀可以复用的做法 |
+| [jacobin-upgrader](skills/jacobin-upgrader/SKILL.md) | 拿基线和对照样例评估 Skill 改得好不好 |
 
-普通 `$jacobin` 工程任务先交付，再做一次低优先级检查。**最多 30 秒、1 条记录，不另开测试或派工。** 没有新证据、任务未结束、用户要求跳过或到时，就直接收尾。下一次任务会优先查已授权的方法库，只复用适用且已验证的方法。
+如果只是普通项目开发，不用管下面两个可选部分。
 
-要保留跨会话经验，可从本仓库根目录运行一次以下命令。它仅初始化一个私有本地库，不启动后台服务、不把使用记录写入仓库。已有库时，不要再初始化；用 `--library` 指定那个已授权且权限受限的目录。
+- **可选领域包** [jacobin-review](packs/android-automotive/jacobin-review/SKILL.md) 只负责审查 Android Automotive 车机显示代码，已移出默认核心包。只有做车机显示项目时才需要单独复制它。
+- **可选自动化流水线** [pipeline/README.md](pipeline/README.md) 用外层 Python 和 SQLite 管任务队列、`git worktree` 独立目录、跨模型盲审和自动检查，不再全靠 AI 自己记进度。运行静态门禁和护栏检查直接执行 `python3 -B scripts/check_skills.py`。
+
+## 这版改了什么（相对于旧版 8 个默认包）
+
+- **单人小原型更快动手**。满足小改动、可逆、无高风险上线条件时，走一页精简 Fast Path，不再反复改好几版大表格，也不会默认去搜招聘 JD。
+- **省上下文**。复盘三层说明抽到按需加载文件，删掉重复抄写的口径，车机专用审查包移到 `packs/android-automotive/`。默认核心 `skills/*/SKILL.md` 从 8 个 988 行缩到 7 个 847 行（少了 11,385 字节）。
+- **把流程控制从提示词挪给脚本**。新增 `scripts/check_skills.py` 硬门禁和 `pipeline/orchestrator.py`（SQLite 管状态、`git worktree` 隔离目录、15 行薄角色卡、不同模型盲审、最多打回 2 轮，只输出本地 `.patch`，由人决定合并）。
+- **安全提单助手**。默认还是由仓库拥有者在 GitHub 自己提 Issue；[`pipeline/report_issue.py`](pipeline/report_issue.py) 只在你想整理脱敏草稿时用，默认 `--dry-run` 不联网。
+
+## 进阶说明（平时不用开）
+
+如果要跨会话记经验，可以手动初始化一个私有本地库（默认不开启，不启动后台服务，不写入当前仓库）。
 
 ```bash
 (
@@ -73,6 +73,4 @@ $jacobin 只诊断这个回归，不改代码。预算到了仍未复现就汇�
 )
 ```
 
-只有同一个 Skill 的同一问题有 **3 个独立、可比且有证据的任务**，才排队做改进。需维护时，可发「`$jacobin` 运行一次低优先级维护轮次：只评估已授权范围内的一个候选，不替换、不发布」，确认维护范围、目标 Skill 和当前基线。已经配置外层调度的环境也可在维护窗口触发此请求；安装 Skill 本身不会启动调度。
-
-每个维护窗口最多 **1 个候选、10 分钟**，用同一批用例对照新旧版。无新证据不重跑；关键失败、缺失指标或超时就停。测试达标只标为待批准，保留回退点，不自动替换正在用的 Skill，也不推 GitHub。详见[学习闭环和停止规则](skills/jacobin/references/learning-loop.md)。
+普通任务结束最多花 30 秒记一条脱敏观察，凑够 3 个独立可比样本才排队做改进。具体停止规则和对照门槛见 [学习闭环说明](skills/jacobin/references/learning-loop.md)。方法库校验脚本另外需要 PyYAML，车机预筛脚本需要 Git，其余核心流程只用 Python 3 标准库和 Markdown。

@@ -19,7 +19,8 @@ Jacobin coordinates the work; it does not implement features or fixes on its own
 | `jacobin-coordination` | 1:1 Skill-Agent ownership, structured handoffs, event logs, and collaboration cost |
 | `jacobin-methodology` | Discover, review, version, and reuse methods |
 | `jacobin-upgrader` | Baselines, run traces, comparison, attribution, and regression-gated Skill improvement |
-| `jacobin-review` | Android Automotive display review only; emit `not_applicable` and stop when that domain is absent |
+
+Optional domain pack (not part of the default core bundle): `packs/android-automotive/jacobin-review` (Android Automotive display review only; emit `not_applicable` and stop when that domain is absent).
 
 ## Default routing
 
@@ -32,6 +33,16 @@ jacobin-scope
   → authorized implementation / verification / review
   → primary delivery → optional bounded learning check
 ```
+
+**Fast Path (0→1 / solo / reversible prototype):** When all hold — single Agent or solo developer, 0→1 prototype or small reversible change, not a Bug/regression, no irreversible action / production data migration / billing / security / credentials / external publication / multi-team launch evaluation, and the user did not ask for a formal scope/JD or plan-only report — align with `jacobin-acceptance`'s small/reversible rule:
+
+```text
+1-page compact contract (scope & non-goals + feasibility preflight + method deviation if any + acceptance tiers & assumed unknowns)
+  → at most 1 blocking clarification round (≤3 questions; skip if non-blocking or user already asked to build)
+  → authorized implementation → verify by tier → primary delivery
+```
+
+Fast Path skips multi-section contract ceremony and marks `jd_research: not_applicable (<reason>)`, never rewriting draft contracts repeatedly once no blocking gap remains. It **never** skips feasibility preflight, proxy-vs-direct honesty, method-deviation records, or `artifact_verified` / `runtime_verified` / `user_verified` separation.
 
 Route by intent. For a Bug, regression, incident, intermittent failure, or an unreproduced defect, insert `jacobin-defect` after scope and before acceptance. A feature request, ordinary change or quoted example alone is not a defect. For mixed requests, isolate the defect work and its evidence; don't use a feature test to close a Bug.
 
@@ -46,7 +57,7 @@ jacobin-scope
 
 `jacobin-defect` owns the diagnostic record and stopping rules, not code ownership. Keep the same task ID, defect record version, budget counters and acceptance contract across any handoff. A diagnosis-only request stops before editing. On exhaustion report `not_reproduced` or `blocked` and stop; neither means fixed. Only confirmed gates with complete evidence can close the defect. A tenfold diff reduction is an optimization target only, never a release gate.
 
-Use `jacobin-review` only when the request contains Android Automotive display code or an explicit request for that review. Do not use it as a generic Web, Python, network, or product reviewer.
+Use the optional `packs/android-automotive/jacobin-review` pack only when the request contains Android Automotive display code or an explicit request for that review. Do not use it as a generic Web, Python, network, or product reviewer.
 
 ## Low-priority learning
 
@@ -58,37 +69,7 @@ Three comparable independent tasks with the same evidenced Skill gap can queue a
 
 ## Reflection abstraction levels
 
-When the user asks for a review, retrospective, methodology summary, or Skill
-improvement, first identify the requested abstraction level. Do not silently
-replace a request for transferable ideas with an audit of fields, tools, or
-workflow mechanics.
-
-Use these levels separately:
-
-1. **Execution review** — what happened, what was slow, what failed, and what
-   evidence exists.
-2. **Skill review** — which instruction, routing rule, acceptance gate, or
-   artifact contract should change.
-3. **Transferable abstraction** — what general principle or reusable way of
-   thinking can be extracted from the case, including where it does not apply.
-
-For a transferable-abstraction request, lead with this chain:
-
-```text
-case fact → judgment → general principle → boundary/counterexample → reusable method
-```
-
-Keep the case and the abstraction distinct. A principle inferred from one case
-is `candidate`, not `validated`; it becomes reusable only after the user confirms
-the intended abstraction or comparable cases support it. Never turn a successful
-fixture, one user's preference, or one tool's behavior into a domain-wide rule.
-
-Before proposing Skill edits, restate the user's expected output in one sentence
-and check it against the response. If the user asks for general ideas, answer the
-general ideas first; Skill changes are a separate proposal with rationale,
-non-goals, evidence, and rollback. If the requested level is ambiguous, present
-the possible levels and ask one focused question rather than choosing the most
-mechanical one.
+Only for reviews, retrospectives, methodology summaries, or Skill-improvement requests, load [references/reflection-levels.md](references/reflection-levels.md) and separate `execution_review`, `skill_review`, and `transferable_abstraction`. Keep one-case principles `candidate` (not `validated`), and never silently turn a general-ideas request into Skill edits.
 
 ## Who does the work?
 

@@ -20,6 +20,7 @@ members:
   - name: jacobin-upgrader
     path: ../../jacobin-upgrader
     role: evaluation
+optional_packs:
   - name: jacobin-review
-    path: ../../jacobin-review
+    path: ../../../packs/android-automotive/jacobin-review
     role: Android display domain review
