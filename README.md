@@ -55,8 +55,8 @@ $jacobin 只排查这个回归，不改代码，到了预算还没复现就停�
 ## 这版改了什么（相对于旧版 8 个默认包）
 
 - **单人小原型更快动手**。满足小改动、可逆、无高风险上线条件时，走一页精简 Fast Path，不再反复改好几版大表格，也不会默认去搜招聘 JD。
-- **省上下文**。复盘三层说明抽到按需加载文件，删掉重复抄写的口径，车机专用审查包移到 `packs/android-automotive/`。默认核心 `skills/*/SKILL.md` 从 8 个 988 行缩到 7 个 847 行（少了 11,385 字节）。
-- **把流程控制从提示词挪给脚本**。新增 `scripts/check_skills.py` 硬门禁和 `pipeline/orchestrator.py`（SQLite 管状态、`git worktree` 隔离目录、15 行薄角色卡、不同模型盲审、最多打回 2 轮，只输出本地 `.patch`，由人决定合并）。
+- **省上下文（v0.6 瘦身）**。默认核心 `skills/{jacobin,jacobin-scope,jacobin-acceptance}` 从 `866L / 68,359B` 压到 **`381L / 27,993B`**（减少 59%），`DEFAULT_MAX_CORE_MD_BYTES` 收紧到 `35,000B`；`jacobin-coordination` 已移除手工 JSON 事件账本与 `record_event.py`，状态机统一归 `pipeline/orchestrator.py` + SQLite。
+- **跨项目自动流水线（已去掉 `claude` 依赖）**。支持 `--worker-card` / `--reviewer-card` 审任意业务项目、独立 `review-diff`、可选 `run-batch --max-workers N`、以及默认 `--dry-run` 的 **`poll-gh` + 可选 `--open-draft-pr`**（只开 Draft PR，绝不自动合并）。`codex_reviewer.sh` 已用本机只读 `codex` 真跑通。
 - **安全提单助手**。默认还是由仓库拥有者在 GitHub 自己提 Issue；[`pipeline/report_issue.py`](pipeline/report_issue.py) 只在你想整理脱敏草稿时用，默认 `--dry-run` 不联网。
 
 ## 进阶说明（平时不用开）

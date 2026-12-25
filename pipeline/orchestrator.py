@@ -178,6 +178,123 @@ def enqueue_from_gh(
     )
 
 
+def open_github_draft_pr(
+    wt: Path,
+    branch: str,
+    base_ref: str,
+    issue_key: str,
+    title: str,
+    body_file: Path,
+    *,
+    gh_bin: str = "gh",
+    gh_repo: str | None = None,
+    timeout: int = 60,
+) -> tuple[bool, str]:
+    """Commit worktree changes, push branch, and create a Draft PR (never merges)."""
+    target_base = base_ref.removeprefix("origin/")
+    run_cmd(["git", "add", "-A"], cwd=wt, timeout=timeout)
+    status = run_cmd(["git", "status", "--porcelain"], cwd=wt, timeout=timeout)
+    if status.stdout.strip():
+        c_res = run_cmd(["git", "commit", "-m", f"chore(auto): {issue_key} {title[:60]}"], cwd=wt, timeout=timeout)
+        if c_res.returncode != 0:
+            return False, f"git commit failed: {(c_res.stderr or c_res.stdout).strip()[:180]}"
+    p_res = run_cmd(["git", "push", "-u", "origin", branch], cwd=wt, timeout=timeout)
+    if p_res.returncode != 0:
+        return False, f"git push failed: {(p_res.stderr or p_res.stdout).strip()[:180]}"
+    argv = [
+        gh_bin, "pr", "create", "--draft",
+        "--head", branch, "--base", target_base,
+        "--title", f"[auto] {title}",
+        "--body-file", str(body_file),
+    ]
+    if gh_repo:
+        argv.extend(["--repo", gh_repo])
+    pr_res = subprocess.run(argv, cwd=wt, text=True, capture_output=True, timeout=timeout)
+    if pr_res.returncode != 0:
+        return False, f"gh pr create failed: {(pr_res.stderr or pr_res.stdout).strip()[:180]}"
+    url = pr_res.stdout.strip().splitlines()[-1] if pr_res.stdout.strip() else ""
+    return True, url
+
+
+def poll_gh_issues(
+    db: sqlite3.Connection,
+    state_dir: Path,
+    repo: Path,
+    worktree_root: Path,
+    *,
+    label: str = "auto",
+    limit: int = 10,
+    max_wip: int = 2,
+    execute: bool = False,
+    open_draft_pr: bool = False,
+    gh_bin: str = "gh",
+    gh_repo: str | None = None,
+    max_workers: int = 1,
+    base_ref: str = "origin/main",
+    worker_cmd: list[str] | None = None,
+    worker_model: str = "unspecified",
+    worker_card_path: Path | None = None,
+    reviewer_card_path: Path | None = None,
+    reviewers: list[dict] | None = None,
+    g1_cmd: list[str] | None = None,
+    g2_cmd: list[str] | None = None,
+    events_jsonl: Path | None = None,
+    timeout: int = 300,
+) -> dict:
+    """List labeled open GitHub Issues; dry-run by default unless execute=True."""
+    argv = [gh_bin, "issue", "list", "--state", "open", "--label", label, "--json", "number,title,body", "--limit", str(limit)]
+    if gh_repo:
+        argv.extend(["--repo", gh_repo])
+    res = subprocess.run(argv, cwd=repo, text=True, capture_output=True, timeout=30)
+    if res.returncode != 0:
+        raise RuntimeError(f"gh issue list failed: {(res.stderr or res.stdout).strip()}")
+    items = json.loads(res.stdout or "[]")
+    discovered: list[str] = []
+    skipped: list[str] = []
+    queued: list[str] = []
+
+    for item in items:
+        key = f"gh-{int(item['number'])}"
+        discovered.append(key)
+        existing = db.execute("SELECT state FROM tasks WHERE issue_key=?", (key,)).fetchone()
+        if existing:
+            skipped.append(key)
+            continue
+        if not execute:
+            queued.append(key)
+            continue
+        enq = enqueue(db, key, str(item.get("title", "")).strip() or key, str(item.get("body", "")), max_wip=max_wip, events_jsonl=events_jsonl)
+        if enq["status"] == "queued":
+            queued.append(key)
+        else:
+            skipped.append(key)
+
+    if not execute:
+        return {"mode": "dry_run", "label": label, "discovered": discovered, "would_enqueue": queued, "already_known": skipped}
+
+    batch = run_batch(
+        state_dir,
+        repo,
+        worktree_root,
+        queued,
+        max_workers=max_workers,
+        base_ref=base_ref,
+        worker_cmd=worker_cmd,
+        worker_model=worker_model,
+        worker_card_path=worker_card_path,
+        reviewer_card_path=reviewer_card_path,
+        reviewers=reviewers,
+        g1_cmd=g1_cmd,
+        g2_cmd=g2_cmd,
+        open_draft_pr=open_draft_pr,
+        gh_bin=gh_bin,
+        gh_repo=gh_repo,
+        events_jsonl=events_jsonl,
+        timeout=timeout,
+    )
+    return {"mode": "execute", "label": label, "discovered": discovered, "enqueued": queued, "skipped": skipped, "batch": batch}
+
+
 def run_cmd(argv: list[str], cwd: Path, env_extra: dict[str, str] | None = None, timeout: int = 300) -> subprocess.CompletedProcess:
     env = os.environ.copy()
     if env_extra:
@@ -361,6 +478,9 @@ def process_task(
     reviewers: list[dict] | None = None,
     g1_cmd: list[str] | None = None,
     g2_cmd: list[str] | None = None,
+    open_draft_pr: bool = False,
+    gh_bin: str = "gh",
+    gh_repo: str | None = None,
     events_jsonl: Path | None = None,
     timeout: int = 300,
 ) -> dict:
@@ -480,12 +600,14 @@ def process_task(
                 return {"issue_key": issue_key, "state": "blocked", "reason": "gate_g2_failed"}
             g2_status = "passed"
 
-        # 5. Local Draft PR artifact (NEVER auto-push / auto-open PR without explicit authorization)
+        # 5. Draft PR artifact (local outbox by default; optional Draft PR push when --open-draft-pr is explicit; NEVER auto-merge)
         outbox = state_dir / "outbox" / issue_key
         outbox.mkdir(parents=True, exist_ok=True)
         patch_file = outbox / f"{issue_key}.patch"
         patch_file.write_text(diff_text, encoding="utf-8")
         pr_body = outbox / "pr-body.md"
+        publication = "local_outbox_only (human merge required)"
+        draft_pr_url = ""
         pr_body.write_text(
             f"# Draft PR: {row['title']}\n\n"
             f"- Issue: `{issue_key}`\n"
@@ -494,9 +616,18 @@ def process_task(
             f"- Reviewer: `{reviewer_used}`\n"
             f"- G1 gate: `passed`\n"
             f"- G2 behavioral eval: `{g2_status}`\n"
-            f"- Publication: `local_outbox_only` (human merge required)\n",
+            f"- Publication: `{publication}`\n",
             encoding="utf-8",
         )
+        if open_draft_pr:
+            ok, pr_info = open_github_draft_pr(
+                wt, branch, base_ref, issue_key, row["title"], pr_body, gh_bin=gh_bin, gh_repo=gh_repo, timeout=min(timeout, 120)
+            )
+            if not ok:
+                set_state(db, issue_key, "blocked", events_jsonl=events_jsonl, reviewer_used=reviewer_used, g2_status=g2_status, patch_path=str(patch_file), block_reason=pr_info)
+                return {"issue_key": issue_key, "state": "blocked", "reason": pr_info, "patch_path": str(patch_file)}
+            draft_pr_url = pr_info
+            publication = f"draft_pr_opened ({draft_pr_url}; human merge required)"
         set_state(
             db,
             issue_key,
@@ -505,9 +636,9 @@ def process_task(
             reviewer_used=reviewer_used,
             g2_status=g2_status,
             patch_path=str(patch_file),
-            detail=f"local patch ready (g2={g2_status})",
+            detail=f"draft_pr ready ({publication})",
         )
-        return {
+        result = {
             "issue_key": issue_key,
             "state": "draft_pr",
             "branch": branch,
@@ -516,6 +647,9 @@ def process_task(
             "g2_status": g2_status,
             "patch_path": str(patch_file),
         }
+        if draft_pr_url:
+            result["draft_pr_url"] = draft_pr_url
+        return result
 
 
 def run_batch(
@@ -533,6 +667,9 @@ def run_batch(
     reviewers: list[dict] | None = None,
     g1_cmd: list[str] | None = None,
     g2_cmd: list[str] | None = None,
+    open_draft_pr: bool = False,
+    gh_bin: str = "gh",
+    gh_repo: str | None = None,
     events_jsonl: Path | None = None,
     timeout: int = 300,
 ) -> dict:
@@ -567,6 +704,9 @@ def run_batch(
                 reviewers=reviewers,
                 g1_cmd=g1_cmd,
                 g2_cmd=g2_cmd,
+                open_draft_pr=open_draft_pr,
+                gh_bin=gh_bin,
+                gh_repo=gh_repo,
                 events_jsonl=events_jsonl,
                 timeout=timeout,
             )
@@ -614,6 +754,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--reviewers-json", default=None)
     p_run.add_argument("--g1-cmd-json", default=None)
     p_run.add_argument("--g2-cmd-json", default=None)
+    p_run.add_argument("--open-draft-pr", action="store_true", help="Opt-in: push branch and open Draft PR (never merges)")
+    p_run.add_argument("--gh-bin", default="gh")
+    p_run.add_argument("--gh-repo", default=None)
 
     p_batch = sub.add_parser("run-batch", help="Run multiple queued tasks across isolated worktrees (opt-in parallel)")
     p_batch.add_argument("issue_keys", nargs="+")
@@ -628,6 +771,29 @@ def main(argv: list[str] | None = None) -> int:
     p_batch.add_argument("--reviewers-json", default=None)
     p_batch.add_argument("--g1-cmd-json", default=None)
     p_batch.add_argument("--g2-cmd-json", default=None)
+    p_batch.add_argument("--open-draft-pr", action="store_true")
+    p_batch.add_argument("--gh-bin", default="gh")
+    p_batch.add_argument("--gh-repo", default=None)
+
+    p_poll = sub.add_parser("poll-gh", help="Poll labeled open GitHub Issues (dry-run by default; never auto-merges)")
+    p_poll.add_argument("--repo", type=Path, required=True)
+    p_poll.add_argument("--worktree-root", type=Path, required=True)
+    p_poll.add_argument("--label", default="auto")
+    p_poll.add_argument("--limit", type=int, default=10)
+    p_poll.add_argument("--max-wip", type=int, default=2)
+    p_poll.add_argument("--max-workers", type=int, default=1)
+    p_poll.add_argument("--base-ref", default="origin/main")
+    p_poll.add_argument("--execute", action="store_true", help="Actually enqueue and run workers (default: dry-run)")
+    p_poll.add_argument("--open-draft-pr", action="store_true", help="Push branch and open Draft PR (human merge required)")
+    p_poll.add_argument("--gh-bin", default="gh")
+    p_poll.add_argument("--gh-repo", default=None)
+    p_poll.add_argument("--worker-model", default="unspecified")
+    p_poll.add_argument("--worker-cmd-json", default=None)
+    p_poll.add_argument("--worker-card", type=Path, default=None)
+    p_poll.add_argument("--reviewer-card", type=Path, default=None)
+    p_poll.add_argument("--reviewers-json", default=None)
+    p_poll.add_argument("--g1-cmd-json", default=None)
+    p_poll.add_argument("--g2-cmd-json", default=None)
 
     p_rev = sub.add_parser("review-diff", help="Standalone blind review of git diff on any repository")
     p_rev.add_argument("--repo", type=Path, required=True)
@@ -672,6 +838,9 @@ def main(argv: list[str] | None = None) -> int:
                 reviewers=parse_reviewers(args.reviewers_json),
                 g1_cmd=json.loads(args.g1_cmd_json) if args.g1_cmd_json else None,
                 g2_cmd=json.loads(args.g2_cmd_json) if args.g2_cmd_json else None,
+                open_draft_pr=args.open_draft_pr,
+                gh_bin=args.gh_bin,
+                gh_repo=args.gh_repo,
                 events_jsonl=args.events_jsonl,
             )
         elif args.cmd == "run-batch":
@@ -680,6 +849,33 @@ def main(argv: list[str] | None = None) -> int:
                 args.repo.resolve(),
                 args.worktree_root.resolve(),
                 args.issue_keys,
+                max_workers=args.max_workers,
+                base_ref=args.base_ref,
+                worker_cmd=json.loads(args.worker_cmd_json) if args.worker_cmd_json else None,
+                worker_model=args.worker_model,
+                worker_card_path=args.worker_card,
+                reviewer_card_path=args.reviewer_card,
+                reviewers=parse_reviewers(args.reviewers_json),
+                g1_cmd=json.loads(args.g1_cmd_json) if args.g1_cmd_json else None,
+                g2_cmd=json.loads(args.g2_cmd_json) if args.g2_cmd_json else None,
+                open_draft_pr=args.open_draft_pr,
+                gh_bin=args.gh_bin,
+                gh_repo=args.gh_repo,
+                events_jsonl=args.events_jsonl,
+            )
+        elif args.cmd == "poll-gh":
+            out = poll_gh_issues(
+                db,
+                args.state_dir.resolve(),
+                args.repo.resolve(),
+                args.worktree_root.resolve(),
+                label=args.label,
+                limit=args.limit,
+                max_wip=args.max_wip,
+                execute=args.execute,
+                open_draft_pr=args.open_draft_pr,
+                gh_bin=args.gh_bin,
+                gh_repo=args.gh_repo,
                 max_workers=args.max_workers,
                 base_ref=args.base_ref,
                 worker_cmd=json.loads(args.worker_cmd_json) if args.worker_cmd_json else None,
