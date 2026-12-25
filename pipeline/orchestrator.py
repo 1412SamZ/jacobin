@@ -523,11 +523,12 @@ def run_cross_review(
         if r_res.returncode != 0:
             if tin is not None:
                 accumulate_usage(usage_acc, tin, tout, src)
+            elif not (r_res.stderr or "").lstrip().startswith("SKIP:"):
+                accumulate_usage(usage_acc, None, None, "unknown")
             continue
         parsed = parse_review_verdict(r_res.stdout)
         if parsed is None:
-            if tin is not None:
-                accumulate_usage(usage_acc, tin, tout, src)
+            accumulate_usage(usage_acc, tin, tout, src)
             continue
         accumulate_usage(usage_acc, tin, tout, src)
         gap, owner = parse_review_meta(r_res.stdout)
@@ -905,11 +906,11 @@ def sync_pr_states(
         try:
             res = subprocess.run(argv, text=True, capture_output=True, timeout=timeout)
             if res.returncode != 0:
-                errors.append(f"{row['issue_key']}: {(res.stderr or res.stdout).strip()[:120]}")
+                errors.append(f"{row['issue_key']}: {REDACT((res.stderr or res.stdout).strip())[:120]}")
                 continue
             data = json.loads(res.stdout or "{}")
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
-            errors.append(f"{row['issue_key']}: {exc}")
+            errors.append(f"{row['issue_key']}: {REDACT(str(exc))[:120]}")
             continue
         raw_state = str(data.get("state", "")).upper()
         old_state = str(row["pr_state"] or "")
@@ -935,6 +936,30 @@ def sync_pr_states(
                 )
     db.commit()
     return {"checked": len(rows), "merged": merged, "closed": closed, "open": still_open, "errors": errors}
+
+
+def ack_retro_snapshot(db: sqlite3.Connection, snapshot_path: Path) -> dict:
+    """Acknowledge strictly the exact (issue_key, updated_at) task versions stored in a snapshot."""
+    data = json.loads(snapshot_path.read_text(encoding="utf-8"))
+    acks = data.get("acks")
+    if not isinstance(acks, dict):
+        raise ValueError("snapshot missing valid 'acks' mapping")
+    pairs: list[tuple[str, float]] = []
+    for key, ts in acks.items():
+        if not isinstance(key, str) or isinstance(ts, bool) or not isinstance(ts, (int, float)):
+            raise ValueError(f"invalid ack entry: {key!r}")
+        validate_issue_key(key)
+        pairs.append((key, float(ts)))
+    db.executemany(
+        "INSERT OR REPLACE INTO retro_acks(issue_key, ack_updated_at) VALUES(?, ?)",
+        pairs,
+    )
+    db.execute(
+        "INSERT INTO retro_runs(ts, finalized_count, summary_json) VALUES(?,?,?)",
+        (time.time(), len(pairs), json.dumps({"acked_snapshot": snapshot_path.name, "count": len(pairs)})),
+    )
+    db.commit()
+    return {"acked": len(pairs), "snapshot_path": str(snapshot_path)}
 
 
 def retro_check(
@@ -1016,13 +1041,18 @@ def retro_check(
 
     has_friction = any(e["sample"] in ("negative", "blocked") or e["round"] > 1 for e in new_finalized)
     batch_trigger = len(new_finalized) >= min_batch_size and has_friction
-    known_tokens = [e for e in finalized if e["tokens_in"] is not None and e["tokens_out"] is not None]
+    full_tokens = [e for e in finalized if e["tokens_in"] is not None and e["tokens_out"] is not None and e["token_source"] not in ("partial", "unknown")]
+    partial_tokens = [e for e in finalized if e["tokens_in"] is not None and e["tokens_out"] is not None and e["token_source"] == "partial"]
+    counted_tokens = full_tokens + partial_tokens
+    unknown_count = len(finalized) - len(counted_tokens)
     cost_summary = {
         "total_wall_ms": sum(e["wall_ms"] for e in finalized),
-        "known_token_tasks": len(known_tokens),
-        "unknown_token_tasks": len(finalized) - len(known_tokens),
-        "tokens_in": sum(e["tokens_in"] for e in known_tokens) if known_tokens else None,
-        "tokens_out": sum(e["tokens_out"] for e in known_tokens) if known_tokens else None,
+        "known_token_tasks": len(full_tokens),
+        "partial_token_tasks": len(partial_tokens),
+        "unknown_token_tasks": unknown_count,
+        "tokens_in": sum(e["tokens_in"] for e in counted_tokens) if counted_tokens else None,
+        "tokens_out": sum(e["tokens_out"] for e in counted_tokens) if counted_tokens else None,
+        "tokens_are_lower_bound": bool(partial_tokens or (counted_tokens and unknown_count > 0)),
     }
 
     trigger = bool(gap_clusters or batch_trigger)
@@ -1050,19 +1080,12 @@ def retro_check(
         "batch_trigger": batch_trigger,
         "cost_summary": cost_summary,
         "new_finalized_tasks": new_finalized,
+        "acks": {e["issue_key"]: e["updated_at"] for e in finalized},
     }
     snap_path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
     out["snapshot_path"] = str(snap_path)
     if mark_reviewed:
-        db.executemany(
-            "INSERT OR REPLACE INTO retro_acks(issue_key, ack_updated_at) VALUES(?, ?)",
-            [(e["issue_key"], e["updated_at"]) for e in finalized],
-        )
-        db.execute(
-            "INSERT INTO retro_runs(ts, finalized_count, summary_json) VALUES(?,?,?)",
-            (time.time(), len(finalized), json.dumps({"gap_clusters": len(gap_clusters), "batch_trigger": batch_trigger})),
-        )
-        db.commit()
+        ack_retro_snapshot(db, snap_path)
     return out
 
 
@@ -1226,7 +1249,8 @@ def main(argv: list[str] | None = None) -> int:
     p_retro.add_argument("--sync-pr-states", action="store_true", help="Read-only gh pr view check (merged=+, closed=-, open=ignored)")
     p_retro.add_argument("--gh-bin", default="gh")
     p_retro.add_argument("--gh-repo", default=None)
-    p_retro.add_argument("--mark-reviewed", action="store_true", help="Advance retro checkpoint after snapshot generation")
+    p_retro.add_argument("--mark-reviewed", action="store_true", help="Acknowledge this run's snapshot immediately")
+    p_retro.add_argument("--ack-snapshot", type=Path, default=None, help="Acknowledge strictly the exact tasks inside an existing retro snapshot JSON")
 
     p_st = sub.add_parser("status")
     p_st.add_argument("--issue-key", default=None)
@@ -1324,16 +1348,19 @@ def main(argv: list[str] | None = None) -> int:
                 timeout=args.timeout,
             )
         elif args.cmd == "retro-check":
-            out = retro_check(
-                db,
-                args.state_dir.resolve(),
-                min_gap_count=args.min_gap_count,
-                min_batch_size=args.min_batch_size,
-                sync_pr=args.sync_pr_states,
-                gh_bin=args.gh_bin,
-                gh_repo=args.gh_repo,
-                mark_reviewed=args.mark_reviewed,
-            )
+            if args.ack_snapshot is not None:
+                out = ack_retro_snapshot(db, args.ack_snapshot.resolve())
+            else:
+                out = retro_check(
+                    db,
+                    args.state_dir.resolve(),
+                    min_gap_count=args.min_gap_count,
+                    min_batch_size=args.min_batch_size,
+                    sync_pr=args.sync_pr_states,
+                    gh_bin=args.gh_bin,
+                    gh_repo=args.gh_repo,
+                    mark_reviewed=args.mark_reviewed,
+                )
         else:
             q = (
                 "SELECT issue_key, state, round, reviewer_used, g2_status, block_reason, "
