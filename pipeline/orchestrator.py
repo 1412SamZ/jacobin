@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,18 @@ import subprocess
 import sys
 import threading
 import time
+
+def _load_redact():
+    ri_path = Path(__file__).resolve().parent / "report_issue.py"
+    spec = importlib.util.spec_from_file_location("_jacobin_report_issue", ri_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"missing {ri_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.redact
+
+
+REDACT = _load_redact()
 
 ISSUE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
 GAP_LINE_RE = re.compile(
@@ -81,6 +94,10 @@ CREATE TABLE IF NOT EXISTS retro_runs (
   ts REAL NOT NULL,
   finalized_count INTEGER NOT NULL,
   summary_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS retro_acks (
+  issue_key TEXT PRIMARY KEY,
+  ack_updated_at REAL NOT NULL
 );
 """
 
@@ -423,6 +440,16 @@ def accumulate_usage(acc: dict, tin: int | None, tout: int | None, src: str) -> 
         acc["has_unknown"] = True
 
 
+def merge_usage_acc(dst: dict, src: dict) -> None:
+    if src.get("has_known"):
+        dst["has_known"] = True
+        dst["sources"].update(src.get("sources", ()))
+        dst["tokens_in"] += int(src.get("tokens_in", 0))
+        dst["tokens_out"] += int(src.get("tokens_out", 0))
+    if src.get("has_unknown"):
+        dst["has_unknown"] = True
+
+
 def finalize_usage(acc: dict) -> tuple[int | None, int | None, str]:
     if not acc["has_known"]:
         return None, None, "unknown"
@@ -511,6 +538,7 @@ def run_cross_review(
                 "tokens_in": f_tin,
                 "tokens_out": f_tout,
                 "token_source": f_src,
+                "usage_acc": usage_acc,
                 "gap": gap,
                 "owner": owner,
             })
@@ -522,6 +550,7 @@ def run_cross_review(
             "tokens_in": f_tin,
             "tokens_out": f_tout,
             "token_source": f_src,
+            "usage_acc": usage_acc,
             "gap": "",
             "owner": "unclear",
         })
@@ -670,9 +699,10 @@ def process_task(
             set_state(
                 db, issue_key, "blocked", events_jsonl=events_jsonl,
                 block_reason=f"worker_failed:{w_res.returncode}",
+                gap=last_gap, owner=last_owner,
                 wall_ms=total_wall_ms, tokens_in=f_tin, tokens_out=f_tout, token_source=f_src,
             )
-            return {"issue_key": issue_key, "state": "blocked", "reason": "worker_failed"}
+            return {"issue_key": issue_key, "state": "blocked", "reason": "worker_failed", "gap": last_gap, "owner": last_owner}
 
         # 2. Cheap deterministic gate G1 BEFORE expensive cross-model review
         set_state(db, issue_key, "gate_g1", events_jsonl=events_jsonl, detail="running G1 static/budget/guardrail gate")
@@ -681,9 +711,10 @@ def process_task(
             set_state(
                 db, issue_key, "blocked", events_jsonl=events_jsonl,
                 block_reason="gate_g1_failed", detail=g1_res.stderr[:180] or g1_res.stdout[:180],
+                gap=last_gap, owner=last_owner,
                 wall_ms=total_wall_ms, tokens_in=f_tin, tokens_out=f_tout, token_source=f_src,
             )
-            return {"issue_key": issue_key, "state": "blocked", "reason": "gate_g1_failed"}
+            return {"issue_key": issue_key, "state": "blocked", "reason": "gate_g1_failed", "gap": last_gap, "owner": last_owner}
 
         g1_output = (g1_res.stdout + ("\n" + g1_res.stderr if g1_res.stderr else "")).strip()[-4000:]
         diff_text = capture_worktree_diff(wt, base_ref)
@@ -691,9 +722,10 @@ def process_task(
             set_state(
                 db, issue_key, "blocked", events_jsonl=events_jsonl,
                 block_reason="empty_diff",
+                gap=last_gap, owner=last_owner,
                 wall_ms=total_wall_ms, tokens_in=f_tin, tokens_out=f_tout, token_source=f_src,
             )
-            return {"issue_key": issue_key, "state": "blocked", "reason": "empty_diff"}
+            return {"issue_key": issue_key, "state": "blocked", "reason": "empty_diff", "gap": last_gap, "owner": last_owner}
 
         diff_file = run_dir / "diff.patch"
         diff_file.write_text(diff_text, encoding="utf-8")
@@ -723,7 +755,10 @@ def process_task(
             meta_out=rv_meta,
         )
         total_wall_ms += int(rv_meta.get("wall_ms", 0))
-        accumulate_usage(usage_acc, rv_meta.get("tokens_in"), rv_meta.get("tokens_out"), str(rv_meta.get("token_source", "unknown")))
+        if "usage_acc" in rv_meta:
+            merge_usage_acc(usage_acc, rv_meta["usage_acc"])
+        else:
+            accumulate_usage(usage_acc, rv_meta.get("tokens_in"), rv_meta.get("tokens_out"), str(rv_meta.get("token_source", "unknown")))
         f_tin, f_tout, f_src = finalize_usage(usage_acc)
         if rv_meta.get("gap"):
             last_gap = str(rv_meta["gap"])
@@ -855,9 +890,9 @@ def sync_pr_states(
     gh_repo: str | None = None,
     timeout: int = 30,
 ) -> dict:
-    """Read-only poll of open Draft PRs: merged=positive, closed=negative, open=ignored."""
+    """Read-only poll of non-merged Draft PRs: merged=positive, closed=negative, open=ignored."""
     rows = db.execute(
-        "SELECT issue_key, pr_url FROM tasks WHERE pr_url != '' AND pr_state IN ('', 'open')"
+        "SELECT issue_key, pr_url, pr_state FROM tasks WHERE pr_url != '' AND pr_state IN ('', 'open', 'closed')"
     ).fetchall()
     merged: list[str] = []
     closed: list[str] = []
@@ -877,24 +912,27 @@ def sync_pr_states(
             errors.append(f"{row['issue_key']}: {exc}")
             continue
         raw_state = str(data.get("state", "")).upper()
+        old_state = str(row["pr_state"] or "")
         if data.get("mergedAt") or raw_state == "MERGED":
-            db.execute(
-                "UPDATE tasks SET pr_state='merged', updated_at=? WHERE issue_key=?",
-                (time.time(), row["issue_key"]),
-            )
+            new_state = "merged"
             merged.append(row["issue_key"])
         elif raw_state == "CLOSED":
-            db.execute(
-                "UPDATE tasks SET pr_state='closed', updated_at=? WHERE issue_key=?",
-                (time.time(), row["issue_key"]),
-            )
+            new_state = "closed"
             closed.append(row["issue_key"])
         else:
-            db.execute(
-                "UPDATE tasks SET pr_state='open' WHERE issue_key=?",
-                (row["issue_key"],),
-            )
+            new_state = "open"
             still_open.append(row["issue_key"])
+        if new_state != old_state:
+            if new_state in ("merged", "closed"):
+                db.execute(
+                    "UPDATE tasks SET pr_state=?, updated_at=? WHERE issue_key=?",
+                    (new_state, time.time(), row["issue_key"]),
+                )
+            else:
+                db.execute(
+                    "UPDATE tasks SET pr_state=? WHERE issue_key=?",
+                    (new_state, row["issue_key"]),
+                )
     db.commit()
     return {"checked": len(rows), "merged": merged, "closed": closed, "open": still_open, "errors": errors}
 
@@ -919,7 +957,7 @@ def retro_check(
     - `pr_state = 'open'` or unpushed local draft_pr -> ignored
     """
     pr_sync = sync_pr_states(db, gh_bin=gh_bin, gh_repo=gh_repo) if sync_pr else None
-    last_ts = float(db.execute("SELECT coalesce(max(ts), 0.0) FROM retro_runs").fetchone()[0])
+    acks = {r["issue_key"]: float(r["ack_updated_at"]) for r in db.execute("SELECT issue_key, ack_updated_at FROM retro_acks").fetchall()}
     ignored_open = int(db.execute("SELECT count(*) FROM tasks WHERE pr_state='open'").fetchone()[0])
     rows = db.execute(
         """SELECT issue_key, title, state, round, reviewer_used, g2_status, block_reason,
@@ -933,13 +971,13 @@ def retro_check(
         sample = "positive" if r["pr_state"] == "merged" else ("negative" if r["pr_state"] == "closed" else "blocked")
         return {
             "issue_key": r["issue_key"],
-            "title": r["title"],
+            "title": REDACT(str(r["title"] or ""))[:200],
             "sample": sample,
             "state": r["state"],
             "round": int(r["round"] or 0),
             "reviewer_used": r["reviewer_used"] or "",
             "g2_status": r["g2_status"] or "needs_measurement",
-            "block_reason": r["block_reason"] or "",
+            "block_reason": REDACT(str(r["block_reason"] or ""))[:240],
             "gap": r["gap"] or "",
             "owner": r["owner"] or "unclear",
             "pr_state": r["pr_state"] or "",
@@ -950,8 +988,12 @@ def retro_check(
             "updated_at": float(r["updated_at"]),
         }
 
+    def _is_new(entry: dict) -> bool:
+        prev = acks.get(entry["issue_key"])
+        return prev is None or entry["updated_at"] > prev
+
     finalized = [_entry(r) for r in rows]
-    new_finalized = [e for e in finalized if e["updated_at"] > last_ts]
+    new_finalized = [e for e in finalized if _is_new(e)]
 
     # Cluster strictly by semantic (gap, owner); never cluster empty gaps or mix owners.
     clusters_map: dict[tuple[str, str], list[dict]] = {}
@@ -969,7 +1011,7 @@ def retro_check(
             "blocked": sum(1 for i in items if i["sample"] == "blocked"),
         }
         for (gap, owner), items in sorted(clusters_map.items())
-        if len(items) >= min_gap_count and any(i["updated_at"] > last_ts for i in items)
+        if len(items) >= min_gap_count and any(_is_new(i) for i in items)
     ]
 
     has_friction = any(e["sample"] in ("negative", "blocked") or e["round"] > 1 for e in new_finalized)
@@ -1012,6 +1054,10 @@ def retro_check(
     snap_path.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
     out["snapshot_path"] = str(snap_path)
     if mark_reviewed:
+        db.executemany(
+            "INSERT OR REPLACE INTO retro_acks(issue_key, ack_updated_at) VALUES(?, ?)",
+            [(e["issue_key"], e["updated_at"]) for e in finalized],
+        )
         db.execute(
             "INSERT INTO retro_runs(ts, finalized_count, summary_json) VALUES(?,?,?)",
             (time.time(), len(finalized), json.dumps({"gap_clusters": len(gap_clusters), "batch_trigger": batch_trigger})),

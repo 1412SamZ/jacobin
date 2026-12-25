@@ -641,13 +641,13 @@ class GateAndPipelineTest(unittest.TestCase):
             self.assertEqual(r1["pr_sync"]["open"], ["pr-open"])
             self.assertNotIn("snapshot_path", r1)
 
-            # 2) Add 3rd finalized (blocked) sample for (wrong-pr-base, skill) -> triggers & writes redacted snapshot
+            # 2) Add 3rd finalized (blocked) sample with secrets in title/block_reason -> triggers & redacts snapshot
             db = sqlite3.connect(state / "pipeline.sqlite3")
             db.execute(
                 "INSERT INTO tasks(issue_key,title,body,state,round,reviewer_used,g2_status,block_reason,patch_path,"
                 "gap,owner,pr_url,pr_state,wall_ms,tokens_in,tokens_out,token_source,updated_at) "
-                "VALUES('blk-3','Third base issue','SECRET_BODY_DO_NOT_LEAK','blocked',3,'r','needs_measurement',"
-                "'review_rounds_exceeded:3','','wrong-pr-base','skill','','',90,40,10,'api_usage',?)",
+                "VALUES('blk-3','Fix sk-1234567890abcdefghij leak','SECRET_BODY_DO_NOT_LEAK','blocked',3,'r','needs_measurement',"
+                "'ghp_1234567890abcdefghij in /Users/alice/repo','','wrong-pr-base','skill','','',90,40,10,'api_usage',?)",
                 (now + 1000.0,),
             )
             db.commit()
@@ -667,6 +667,12 @@ class GateAndPipelineTest(unittest.TestCase):
             self.assertEqual(r2["cost_summary"]["known_token_tasks"], 2)
             snap_text = Path(r2["snapshot_path"]).read_text(encoding="utf-8")
             self.assertNotIn("SECRET_BODY_DO_NOT_LEAK", snap_text)
+            self.assertNotIn("sk-1234567890abcdefghij", snap_text)
+            self.assertNotIn("ghp_1234567890abcdefghij", snap_text)
+            self.assertNotIn("/Users/alice/repo", snap_text)
+            self.assertIn("[REDACTED_API_KEY]", snap_text)
+            self.assertIn("[REDACTED_GH_TOKEN]", snap_text)
+            self.assertIn("[REDACTED_PATH]", snap_text)
 
             # 3) Immediately re-running after --mark-reviewed stays quiet (0 re-trigger)
             r3 = json.loads(subprocess.check_output([
@@ -675,6 +681,87 @@ class GateAndPipelineTest(unittest.TestCase):
             ], text=True))
             self.assertFalse(r3["trigger"])
             self.assertEqual(r3["new_finalized"], 0)
+
+            # 4) Closed PR reopened and merged -> re-synced as positive & re-triggers!
+            fake_gh_reopen = tmp / "fake_gh_reopen.py"
+            fake_gh_reopen.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "url = sys.argv[3]\n"
+                "if url.endswith('/3'): print(json.dumps({'state': 'MERGED', 'mergedAt': '2026-12-26T00:00:00Z'}))\n"
+                "else: print(json.dumps({'state': 'OPEN', 'mergedAt': None}))\n",
+                encoding="utf-8",
+            )
+            fake_gh_reopen.chmod(0o755)
+            r4 = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "retro-check", "--sync-pr-states", "--gh-bin", str(fake_gh_reopen),
+                "--min-gap-count", "3", "--min-batch-size", "10",
+            ], text=True))
+            self.assertTrue(r4["trigger"])
+            self.assertEqual(r4["pr_sync"]["merged"], ["pr-closed"])
+            self.assertEqual(r4["gap_clusters"][0]["positive"], 2)
+            self.assertEqual(r4["gap_clusters"][0]["negative"], 0)
+
+    def test_mixed_reviewer_usage_preserved_and_early_block_keeps_gap(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            repo = make_temp_repo(tmp)
+            state = tmp / "state"
+            wts = tmp / "wts"
+            worker = tmp / "worker.py"
+            worker.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os; from pathlib import Path\n"
+                "p = Path(os.environ['JACOBIN_WORKTREE']) / 'README.md'\n"
+                "if os.environ['JACOBIN_ROUND'] == '1':\n"
+                "    p.write_text(p.read_text(encoding='utf-8') + '\\nRound1\\n', encoding='utf-8')\n"
+                "else:\n"
+                "    (Path(os.environ['JACOBIN_WORKTREE']) / 'skills/jacobin-acceptance/SKILL.md').write_text('broken', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            worker.chmod(0o755)
+            rv_fail = tmp / "rv_fail.py"
+            rv_fail.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys; from pathlib import Path\n"
+                "Path(os.environ['JACOBIN_USAGE_FILE']).write_text(json.dumps({'tokens_in': 100, 'tokens_out': 10, 'source': 'api_usage'}), encoding='utf-8')\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            rv_fail.chmod(0o755)
+            rv_ok = tmp / "rv_ok.py"
+            rv_ok.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os; from pathlib import Path\n"
+                "Path(os.environ['JACOBIN_USAGE_FILE']).write_text(json.dumps({'tokens_in': 200, 'tokens_out': 20, 'source': 'cli_json'}), encoding='utf-8')\n"
+                "print('REQUEST_CHANGES\\n- P1 | README.md:1 | fix | ex | fix\\ngap=wrong-pr-base | owner=skill')\n",
+                encoding="utf-8",
+            )
+            rv_ok.chmod(0o755)
+            subprocess.check_call(
+                [sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "enqueue", "iss-mix", "--title", "Mix test"],
+                stdout=subprocess.DEVNULL,
+            )
+            out = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "run", "iss-mix",
+                "--repo", str(repo), "--worktree-root", str(wts),
+                "--worker-model", "antigravity", "--worker-cmd-json", json.dumps([str(worker)]),
+                "--reviewers-json", json.dumps([
+                    {"name": "down", "model": "kimi", "cmd": [str(rv_fail)]},
+                    {"name": "codex-rv", "model": "codex", "cmd": [str(rv_ok)]},
+                ]),
+            ], text=True))
+            self.assertEqual(out["state"], "blocked")
+            self.assertEqual(out["reason"], "gate_g1_failed")
+            st = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state), "status", "--issue-key", "iss-mix",
+            ], text=True))[0]
+            self.assertEqual(st["gap"], "wrong-pr-base")
+            self.assertEqual(st["owner"], "skill")
+            self.assertEqual(st["tokens_in"], 300)
+            self.assertEqual(st["tokens_out"], 30)
+            self.assertEqual(st["token_source"], "partial")
 
 
 if __name__ == "__main__":
