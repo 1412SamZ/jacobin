@@ -94,11 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with urllib.request.urlopen(req, timeout=args.timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        content = data["choices"][0]["message"]["content"]
-        if not isinstance(content, str) or not content.strip():
-            raise ValueError("empty or non-string review content")
         usage_file = os.environ.get("JACOBIN_USAGE_FILE", "")
-        usage = data.get("usage")
+        usage = data.get("usage") if isinstance(data, dict) else None
         if usage_file and isinstance(usage, dict):
             tin = usage.get("prompt_tokens")
             tout = usage.get("completion_tokens")
@@ -113,6 +110,9 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 except OSError:
                     pass
+        content = data["choices"][0]["message"]["content"]
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("empty or non-string review content")
     except (urllib.error.URLError, TimeoutError, OSError, KeyError, IndexError, TypeError, ValueError) as exc:
         print(f"ERROR: {args.provider} review request failed: {exc}", file=sys.stderr)
         return 1

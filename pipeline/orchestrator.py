@@ -401,8 +401,10 @@ def parse_review_meta(output: str) -> tuple[str, str]:
     for line in output.splitlines():
         match = GAP_LINE_RE.match(line)
         if match:
-            gap = match.group(1).lower()
-            owner = match.group(2).lower()
+            candidate = match.group(1).lower()
+            if REDACT(candidate) == candidate:
+                gap = candidate
+                owner = match.group(2).lower()
     return gap, owner
 
 
@@ -951,7 +953,8 @@ def ack_retro_snapshot(db: sqlite3.Connection, snapshot_path: Path) -> dict:
         validate_issue_key(key)
         pairs.append((key, float(ts)))
     db.executemany(
-        "INSERT OR REPLACE INTO retro_acks(issue_key, ack_updated_at) VALUES(?, ?)",
+        "INSERT INTO retro_acks(issue_key, ack_updated_at) VALUES(?, ?) "
+        "ON CONFLICT(issue_key) DO UPDATE SET ack_updated_at = MAX(retro_acks.ack_updated_at, excluded.ack_updated_at)",
         pairs,
     )
     db.execute(
@@ -994,17 +997,20 @@ def retro_check(
 
     def _entry(r: sqlite3.Row) -> dict:
         sample = "positive" if r["pr_state"] == "merged" else ("negative" if r["pr_state"] == "closed" else "blocked")
+        raw_gap = str(r["gap"] or "")
+        safe_gap = raw_gap if (raw_gap and REDACT(raw_gap) == raw_gap) else ""
+        safe_owner = str(r["owner"] or "unclear") if safe_gap else "unclear"
         return {
             "issue_key": r["issue_key"],
             "title": REDACT(str(r["title"] or ""))[:200],
             "sample": sample,
             "state": r["state"],
             "round": int(r["round"] or 0),
-            "reviewer_used": r["reviewer_used"] or "",
+            "reviewer_used": REDACT(str(r["reviewer_used"] or ""))[:120],
             "g2_status": r["g2_status"] or "needs_measurement",
             "block_reason": REDACT(str(r["block_reason"] or ""))[:240],
-            "gap": r["gap"] or "",
-            "owner": r["owner"] or "unclear",
+            "gap": safe_gap,
+            "owner": safe_owner,
             "pr_state": r["pr_state"] or "",
             "wall_ms": int(r["wall_ms"] or 0),
             "tokens_in": r["tokens_in"],

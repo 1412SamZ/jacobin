@@ -731,6 +731,50 @@ class GateAndPipelineTest(unittest.TestCase):
             self.assertNotIn("/Users/alice/repo", err_joined)
             self.assertIn("[REDACTED_GH_TOKEN]", err_joined)
 
+            # 5) Reverse snapshot ack order never regresses a newer ack; secret-like gap excluded
+            subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "retro-check", "--ack-snapshot", r4["snapshot_path"],
+            ], text=True)
+            # Re-ack older r2 snapshot (where pr-closed had earlier updated_at)
+            subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "retro-check", "--ack-snapshot", r2["snapshot_path"],
+            ], text=True)
+            r5 = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "retro-check", "--min-gap-count", "3", "--min-batch-size", "10",
+            ], text=True))
+            self.assertFalse(r5["trigger"])
+            self.assertEqual(r5["new_finalized"], 0)
+
+            db = sqlite3.connect(state / "pipeline.sqlite3")
+            db.execute(
+                "INSERT INTO tasks(issue_key,title,body,state,round,reviewer_used,g2_status,block_reason,patch_path,"
+                "gap,owner,pr_url,pr_state,wall_ms,tokens_in,tokens_out,token_source,updated_at) "
+                "VALUES('sec-gap','Sec','secret','blocked',1,'r','needs_measurement','fail','',"
+                "'sk-1234567890abcdefghij','skill','','',10,None,None,'unknown',?)"
+                .replace("None", "NULL"),
+                (now + 3000.0,),
+            )
+            db.commit()
+            db.close()
+            r6 = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "retro-check", "--min-gap-count", "1", "--min-batch-size", "10",
+            ], text=True))
+            self.assertFalse(r6["trigger"])
+            self.assertEqual(r6["new_finalized"], 1)
+            self.assertEqual(r6["gap_clusters"], [])
+            # Also verify with batch trigger enabled that the secret-like gap never leaks into snapshot
+            r6b = json.loads(subprocess.check_output([
+                sys.executable, "-B", str(ORCH_SCRIPT), "--state-dir", str(state),
+                "retro-check", "--min-gap-count", "1", "--min-batch-size", "1",
+            ], text=True))
+            self.assertTrue(r6b["trigger"])
+            snap6 = Path(r6b["snapshot_path"]).read_text(encoding="utf-8")
+            self.assertNotIn("sk-1234567890abcdefghij", snap6)
+
     def test_mixed_reviewer_usage_preserved_and_early_block_keeps_gap(self):
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
@@ -839,6 +883,45 @@ class GateAndPipelineTest(unittest.TestCase):
             self.assertEqual(out["state"], "draft_pr")
             self.assertEqual(out["tokens_in"], 60)
             self.assertEqual(out["token_source"], "partial")
+
+    def test_openai_compat_persists_usage_even_when_content_invalid(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import os
+        import threading
+
+        class _BadContentHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                body = json.dumps({
+                    "choices": [{"message": {"content": None}}],
+                    "usage": {"prompt_tokens": 77, "completion_tokens": 0},
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _BadContentHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                usage_path = Path(td) / "usage.json"
+                helper = ROOT / "pipeline" / "wrappers" / "openai_compat_reviewer.py"
+                env = {**os.environ, "DEEPSEEK_API_KEY": "test-dummy", "JACOBIN_USAGE_FILE": str(usage_path), "JACOBIN_ISSUE_TITLE": "t"}
+                res = subprocess.run(
+                    [sys.executable, "-B", str(helper), "--provider", "deepseek", "--base-url", f"http://127.0.0.1:{srv.server_address[1]}/v1"],
+                    env=env, text=True, capture_output=True,
+                )
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(json.loads(usage_path.read_text(encoding="utf-8")), {"tokens_in": 77, "tokens_out": 0, "source": "api_usage"})
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":
