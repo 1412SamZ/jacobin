@@ -1,0 +1,7 @@
+[
+  {"name": "codex-rv", "model": "codex", "cmd": ["pipeline/wrappers/codex_reviewer.sh"]},
+  {"name": "claude-rv", "model": "claude", "cmd": ["pipeline/wrappers/claude_reviewer.sh"]},
+  {"name": "kimi-rv", "model": "kimi", "cmd": ["pipeline/wrappers/kimi_reviewer.sh"]},
+  {"name": "glm-rv", "model": "glm", "cmd": ["pipeline/wrappers/glm_reviewer.sh"]},
+  {"name": "deepseek-rv", "model": "deepseek", "cmd": ["pipeline/wrappers/deepseek_reviewer.sh"]}
+]

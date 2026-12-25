@@ -36,12 +36,14 @@ python3 -B pipeline/report_issue.py \
 python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline enqueue-gh 12
 python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline enqueue iss-12 --title "Clarify Fast Path"
 
-# 4. Run in an isolated worktree using the wrapper templates under pipeline/wrappers/
+# 4. Default combo: Antigravity worker (`agy`, falling back to `gemini`) + Codex reviewer
+# Optional reviewers in pipeline/default-reviewers.json (claude / kimi / glm / deepseek)
+# auto-skip cleanly whenever their CLI binary or API key is absent.
 python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
   --events-jsonl ~/.jacobin-pipeline/events.jsonl \
   run gh-12 --repo . --worktree-root /tmp/jacobin-worktrees \
-  --worker-model gemini --worker-cmd-json '["pipeline/wrappers/codex_worker.sh"]' \
-  --reviewers-json '[{"name":"codex-rv","model":"codex","cmd":["pipeline/wrappers/codex_reviewer.sh"]}]'
+  --worker-model antigravity --worker-cmd-json '["pipeline/wrappers/antigravity_worker.sh"]' \
+  --reviewers-json "$(cat pipeline/default-reviewers.json)"
 
 # 5. Run on ANY business repo using a custom Skill/pack as the reviewer card
 python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
@@ -74,4 +76,5 @@ python3 -B pipeline/orchestrator.py --state-dir ~/.jacobin-pipeline \
 
 - Wrapper scripts (`pipeline/wrappers/`) read `JACOBIN_ISSUE_TITLE`, `JACOBIN_ISSUE_BODY`, `JACOBIN_WORKTREE`, `JACOBIN_ROLE_CARD`, `JACOBIN_ROUND`, `JACOBIN_REVIEW_FEEDBACK`, `JACOBIN_DIFF`, and `JACOBIN_G1_OUTPUT` from the environment (so untrusted Issue text is never shell-interpolated).
 - `pipeline.sqlite3` is the single state machine for queue, dedup, retries, and `events.jsonl` (legacy manual `record_event.py` / event schemas were removed).
-- `codex_reviewer.sh` is verified live via `review-diff`; `codex_worker.sh` and `G2` behavioral evaluation remain `needs_measurement`.
+- `codex_reviewer.sh` is verified live via `review-diff`; `antigravity_worker.sh`, `codex_worker.sh`, `claude_reviewer.sh`, `kimi/glm/deepseek` API wrappers, and `G2` behavioral evaluation remain `needs_measurement`.
+- Optional OpenAI-compatible reviewers read `KIMI_API_KEY`/`MOONSHOT_API_KEY`, `GLM_API_KEY`/`ZHIPU_API_KEY`, or `DEEPSEEK_API_KEY` from the environment and exit `1` cleanly when unset so `orchestrator.py` skips them automatically.

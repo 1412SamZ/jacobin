@@ -426,6 +426,84 @@ class GateAndPipelineTest(unittest.TestCase):
             self.assertEqual(second["enqueued"], [])
             self.assertEqual(second["skipped"], ["gh-77"])
 
+    def test_optional_reviewers_skip_when_missing_and_openai_compat_works(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import os
+        import threading
+
+        # 1) default-reviewers.json keeps codex primary and lists optional fallbacks
+        cfg = json.loads((ROOT / "pipeline" / "default-reviewers.json").read_text(encoding="utf-8"))
+        self.assertEqual([r["model"] for r in cfg], ["codex", "claude", "kimi", "glm", "deepseek"])
+
+        # 2) claude_reviewer.sh and antigravity_worker.sh cleanly skip when CLIs are absent
+        res_claude = subprocess.run(
+            ["bash", str(ROOT / "pipeline" / "wrappers" / "claude_reviewer.sh")],
+            env={"PATH": "/usr/bin:/bin", "JACOBIN_ISSUE_TITLE": "t"},
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(res_claude.returncode, 0)
+        self.assertIn("SKIP", res_claude.stderr)
+        res_ag = subprocess.run(
+            ["bash", str(ROOT / "pipeline" / "wrappers" / "antigravity_worker.sh")],
+            env={
+                "PATH": "/usr/bin:/bin",
+                "JACOBIN_WORKTREE": str(ROOT),
+                "JACOBIN_ROLE_CARD": str(ROOT / "pipeline" / "cards" / "worker.md"),
+                "JACOBIN_ISSUE_TITLE": "t",
+            },
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(res_ag.returncode, 0)
+        self.assertIn("SKIP", res_ag.stderr)
+
+        # 3) openai_compat_reviewer.py skips cleanly when API key is missing
+        helper = ROOT / "pipeline" / "wrappers" / "openai_compat_reviewer.py"
+        clean_env = {k: v for k, v in os.environ.items() if "API_KEY" not in k}
+        clean_env["JACOBIN_ISSUE_TITLE"] = "t"
+        res_miss = subprocess.run(
+            [sys.executable, "-B", str(helper), "--provider", "deepseek"],
+            env=clean_env,
+            text=True,
+            capture_output=True,
+        )
+        self.assertNotEqual(res_miss.returncode, 0)
+        self.assertIn("SKIP", res_miss.stderr)
+
+        # 4) openai_compat_reviewer.py returns parsed APPROVE against a mock loopback server
+        class _Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                body = json.dumps({"choices": [{"message": {"content": "APPROVE\n- P2 | a.py:1 | ok | none | none"}}]}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        srv = HTTPServer(("127.0.0.1", 0), _Handler)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            env = {**clean_env, "KIMI_API_KEY": "test-dummy", "JACOBIN_ISSUE_TITLE": "Test", "JACOBIN_DIFF": "+x=1"}
+            res_ok = subprocess.run(
+                [sys.executable, "-B", str(helper), "--provider", "kimi", "--base-url", f"http://127.0.0.1:{port}/v1"],
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            self.assertTrue(res_ok.stdout.startswith("APPROVE"))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
