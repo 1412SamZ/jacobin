@@ -33,6 +33,16 @@ jacobin-scope
   → primary delivery → optional bounded learning check
 ```
 
+**Fast Path (0→1 / solo / reversible prototype):** When all hold — single Agent or solo developer, 0→1 prototype or small reversible change, not a Bug/regression, no irreversible action / production data migration / billing / security / credentials / external publication / multi-team launch evaluation, and the user did not ask for a formal scope/JD or plan-only report — align with `jacobin-acceptance`'s small/reversible rule:
+
+```text
+1-page compact contract (scope & non-goals + feasibility preflight + method deviation if any + acceptance tiers & assumed unknowns)
+  → at most 1 blocking clarification round (≤3 questions; skip if non-blocking or user already asked to build)
+  → authorized implementation → verify by tier → primary delivery
+```
+
+Fast Path skips multi-section contract ceremony and marks `jd_research: not_applicable (<reason>)`, never rewriting draft contracts repeatedly once no blocking gap remains. It **never** skips feasibility preflight, proxy-vs-direct honesty, method-deviation records, or `artifact_verified` / `runtime_verified` / `user_verified` separation.
+
 Route by intent. For a Bug, regression, incident, intermittent failure, or an unreproduced defect, insert `jacobin-defect` after scope and before acceptance. A feature request, ordinary change or quoted example alone is not a defect. For mixed requests, isolate the defect work and its evidence; don't use a feature test to close a Bug.
 
 ```text
